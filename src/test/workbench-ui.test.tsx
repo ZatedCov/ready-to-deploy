@@ -100,6 +100,52 @@ describe("JSON-only streaming workbench UI", () => {
     expect(screen.getByText(/自动 → Anthropic Messages/)).toBeInTheDocument();
   });
 
+  it("runs JSON array items concurrently and renders separate request streams", async () => {
+    const encoder = new TextEncoder();
+    let active = 0;
+    let maxActive = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        payload: { messages: { content: string }[] };
+      };
+      const text = body.payload.messages[0]?.content ?? "";
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, text === "one" ? 30 : 0));
+      active -= 1;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(`${JSON.stringify({ t: "text", d: text })}\n${JSON.stringify({ t: "done" })}\n`),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      );
+    });
+
+    renderWorkbench();
+    fireEvent.change(screen.getByLabelText("请求 JSON 输入"), {
+      target: {
+        value: JSON.stringify([
+          { model: "openai/gpt-6.1-sol", messages: [{ role: "user", content: "one" }] },
+          { model: "openai/gpt-6.1-sol", messages: [{ role: "user", content: "two" }] },
+        ]),
+      },
+    });
+    expect(screen.getByText("并发 2 个请求")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "发送 JSON" }));
+
+    expect(await screen.findByText("req_1")).toBeInTheDocument();
+    expect(await screen.findByText("req_2")).toBeInTheDocument();
+    expect(await screen.findByText("one")).toBeInTheDocument();
+    expect(await screen.findByText("two")).toBeInTheDocument();
+    expect(maxActive).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("streams text and tool calls and renders structured HTTP error passback", async () => {
     const encoder = new TextEncoder();
     const ndjson = [

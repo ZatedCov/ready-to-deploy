@@ -34,6 +34,7 @@ import { MessageResponse } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { TemplateMenu } from "@/components/chat/template-menu";
 import { BatchResults, type BatchResultItem } from "@/components/chat/batch-results";
+import { ApiEndpointDialog } from "@/components/chat/api-endpoint-dialog";
 import {
   PROTOCOL_LABELS,
   PROTOCOLS,
@@ -893,6 +894,8 @@ function JsonWorkbenchPage() {
               流式
             </Label>
           </div>
+
+          <ApiEndpointDialog disabled={busy} />
 
           <TemplateMenu
             templates={templates}

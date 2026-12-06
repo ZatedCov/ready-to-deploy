@@ -107,6 +107,29 @@ describe("Strict JSON-only validation & automatic protocol detection", () => {
     ).toBe(false);
   });
 
+  it("validates a JSON array as independent requests and names the failing item", () => {
+    const parsed = parseJsonRequestText(
+      JSON.stringify([
+        { model: "openai/gpt-6.1-sol", messages: [{ role: "user", content: "one" }] },
+        {
+          model: "google/gemini-3.8-flash",
+          contents: [{ role: "user", parts: [{ text: "two" }] }],
+        },
+      ]),
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok && "requests" in parsed) {
+      expect(parsed.requests).toHaveLength(2);
+      expect(parsed.requests[0]?.model).toBe("openai/gpt-6.1-sol");
+      expect(parsed.requests[1]?.model).toBe("google/gemini-3.8-flash");
+    } else {
+      throw new Error("Expected a request array");
+    }
+    const invalid = parseJsonRequestText('[{"model":"m","messages":[]},{}]');
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) expect(invalid.error).toContain("第 2 个请求");
+  });
+
   it("auto-detects all four native protocols accurately", () => {
     expect(
       detectRequestProtocol({

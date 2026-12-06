@@ -7,8 +7,11 @@
 - [x] Structured HTTP & mid-stream protocol-native error passback (status, Retry-After, diagnostics JSON)
 - [x] Multi-turn assistant & tool-call reply append back into request JSON
 - [x] JSON templates: built-in presets for all four protocols, save/load/delete, export/import as file
-- [ ] Pass official native reasoning JSON parameters through unchanged; translate only when the selected model lacks the requested protocol surface
-- [ ] Accept a JSON array of requests, auto-detect each protocol, and execute all requests concurrently
-- [ ] Keep every request's streaming events and final output separate by request ID in the UI
-- [ ] Pass upstream error payloads downstream without blanking or replacing their details
-- [ ] Commit the completed changes to the user's GitHub repository
+- [x] Pass official native reasoning JSON parameters through unchanged; translate only when the selected model lacks the requested protocol surface
+- [x] Accept a JSON array of requests, auto-detect each protocol, and execute all requests concurrently
+- [x] Keep every request's streaming events and final output separate by request ID in the UI
+- [x] Pass upstream error payloads downstream without blanking or replacing their details
+- [x] Commit the completed changes to the user's GitHub repository
+- [x] Expose an authenticated downstream API accepting one native JSON request or an optional array
+- [x] Let independent HTTP requests run concurrently, each with its own immediate streaming response
+- [x] Run optional array requests concurrently and stream each downstream event with its request ID
