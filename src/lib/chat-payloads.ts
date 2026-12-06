@@ -360,15 +360,17 @@ export function geminiRequestToChatPayload(body: UnknownRecord, modelId: string)
     const thinking = pickField(genConfig, "thinkingConfig", "thinking_config");
     if (isRecord(thinking)) {
       const level = asString(pickField(thinking, "thinkingLevel", "thinking_level"))?.toLowerCase();
-      if (level === "minimal" || level === "low") payload["reasoning_effort"] = "low";
-      else if (level === "medium") payload["reasoning_effort"] = "medium";
-      else if (level === "high") payload["reasoning_effort"] = "high";
-      else if (level === "none") payload["reasoning_effort"] = "none";
-      else {
+      if (level === "minimal" || level === "low" || level === "medium" || level === "high") {
+        payload["reasoning_effort"] = level;
+      } else if (level === "none") {
+        payload["reasoning_effort"] = "none";
+      } else {
         const budget = asNumber(pickField(thinking, "thinkingBudget", "thinking_budget"));
-        if (budget !== undefined) {
+        // Gemini's -1 means dynamic thinking; it must not become OpenAI's "none".
+        if (budget === 0) payload["reasoning_effort"] = "none";
+        else if (budget !== undefined && budget > 0) {
           payload["reasoning_effort"] =
-            budget <= 0 ? "none" : budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high";
+            budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high";
         }
       }
     }
@@ -1053,6 +1055,25 @@ export function prepareUpstreamCall(
     ) {
       cleaned["max_completion_tokens"] = cleaned["max_tokens"];
       delete cleaned["max_tokens"];
+    }
+    // This upstream rejects function tools with reasoning_effort on Chat Completions;
+    // preserve the requested effort while using the compatible Responses surface.
+    if (
+      selectedModel.id.startsWith("openai/") &&
+      selectedModel.surfaces.includes("responses") &&
+      Array.isArray(cleaned["tools"]) &&
+      cleaned["tools"].length > 0
+    ) {
+      return {
+        ok: true,
+        prepared: {
+          protocol: "chat-completions",
+          surface: "responses",
+          bridged: true,
+          stream,
+          upstreamPayload: openAIChatToResponsesPayload(cleaned, selectedModel.id),
+        },
+      };
     }
     if (stream && cleaned["stream_options"] === undefined) {
       cleaned["stream_options"] = { include_usage: true };

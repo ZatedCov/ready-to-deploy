@@ -171,7 +171,6 @@ describe("Gateway-native payload preparation (zero forced system prompt)", () =>
           { role: "developer", content: "Be concise." },
           { role: "user", content: "Hi" },
         ],
-        tools: [{ type: "function", function: { name: "ping", parameters: { type: "object" } } }],
       },
       {
         id: "openai/gpt-6.1-sol",
@@ -290,6 +289,122 @@ describe("Gateway-native payload preparation (zero forced system prompt)", () =>
       { type: "function_call", call_id: "c1", name: "f", arguments: "{}" },
       { type: "function_call_output", call_id: "c1", output: "ok" },
     ]);
+  });
+});
+
+describe("Official native reasoning JSON parameters", () => {
+  it("passes Chat Completions reasoning_effort through natively without tools", () => {
+    const res = prepareUpstreamCall(
+      {
+        model: "openai/gpt-6.1-sol",
+        reasoning_effort: "high",
+        messages: [{ role: "user", content: "Hi" }],
+      },
+      {
+        id: "openai/gpt-6.1-sol",
+        name: "GPT 6.1 Sol",
+        ownedBy: "openai",
+        surfaces: ["chat-completions", "responses"],
+      },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.prepared.surface).toBe("chat-completions");
+    expect(res.prepared.bridged).toBe(false);
+    expect(res.prepared.upstreamPayload["reasoning_effort"]).toBe("high");
+  });
+
+  it("uses Responses for Chat tools with reasoning while preserving the effort value", () => {
+    const res = prepareUpstreamCall(
+      {
+        model: "openai/gpt-6.1-sol",
+        reasoning_effort: "high",
+        messages: [{ role: "user", content: "Hi" }],
+        tools: [
+          { type: "function", function: { name: "f", parameters: { type: "object" } } },
+        ],
+      },
+      {
+        id: "openai/gpt-6.1-sol",
+        name: "GPT 6.1 Sol",
+        ownedBy: "openai",
+        surfaces: ["chat-completions", "responses"],
+      },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.prepared.surface).toBe("responses");
+    expect(res.prepared.bridged).toBe(true);
+    expect(res.prepared.upstreamPayload["reasoning"]).toEqual({ effort: "high" });
+    expect(res.prepared.upstreamPayload["reasoning_effort"]).toBeUndefined();
+  });
+
+  it("passes the complete Responses reasoning object through unchanged", () => {
+    const reasoning = { effort: "max", summary: "auto" };
+    const res = prepareUpstreamCall(
+      { model: "openai/gpt-6.1-sol", input: "Hi", reasoning },
+      {
+        id: "openai/gpt-6.1-sol",
+        name: "GPT 6.1 Sol",
+        ownedBy: "openai",
+        surfaces: ["chat-completions", "responses"],
+      },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.prepared.surface).toBe("responses");
+    expect(res.prepared.bridged).toBe(false);
+    expect(res.prepared.upstreamPayload["reasoning"]).toEqual(reasoning);
+  });
+
+  it("passes Anthropic adaptive thinking and output_config.effort through unchanged", () => {
+    const thinking = { type: "adaptive" };
+    const outputConfig = { effort: "high" };
+    const res = prepareUpstreamCall(
+      {
+        model: "anthropic/claude-fable-5-1",
+        messages: [{ role: "user", content: "Hi" }],
+        max_tokens: 1024,
+        thinking,
+        output_config: outputConfig,
+      },
+      {
+        id: "anthropic/claude-fable-5-1",
+        name: "Claude Fable 5.1",
+        ownedBy: "anthropic",
+        surfaces: ["messages"],
+      },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.prepared.protocol).toBe("messages");
+    expect(res.prepared.surface).toBe("messages");
+    expect(res.prepared.bridged).toBe(false);
+    expect(res.prepared.upstreamPayload["thinking"]).toEqual(thinking);
+    expect(res.prepared.upstreamPayload["output_config"]).toEqual(outputConfig);
+  });
+
+  it("preserves Gemini thinking levels when bridging and keeps -1 dynamic", () => {
+    const base = {
+      contents: [{ role: "user", parts: [{ text: "Hi" }] }],
+    };
+    const minimal = geminiRequestToChatPayload(
+      { ...base, generationConfig: { thinkingConfig: { thinkingLevel: "MINIMAL" } } },
+      "google/gemini-3.8-flash",
+    );
+    expect(minimal["reasoning_effort"]).toBe("minimal");
+
+    const high = geminiRequestToChatPayload(
+      { ...base, generationConfig: { thinkingConfig: { thinkingLevel: "HIGH" } } },
+      "google/gemini-3.8-flash",
+    );
+    expect(high["reasoning_effort"]).toBe("high");
+
+    const dynamic = geminiRequestToChatPayload(
+      { ...base, generationConfig: { thinkingConfig: { thinkingBudget: -1 } } },
+      "google/gemini-3.8-flash",
+    );
+    expect(dynamic["reasoning_effort"]).toBeUndefined();
   });
 });
 
@@ -511,5 +626,18 @@ describe("/api/chat native streaming and structured error passback", () => {
         error: { code: 429, status: "RESOURCE_EXHAUSTED" },
       });
     }
+  });
+});
+
+import { describe as d2, it as i2, expect as e2 } from "vitest";
+import { prepareUpstreamCall as prep2 } from "@/lib/chat-payloads";
+d2("openai tools on chat-completions", () => {
+  i2("sends tool requests through the Responses interface", () => {
+    const r = prep2(
+      { model: "openai/gpt-6.1-sol", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "f", parameters: { type: "object" } } }] },
+      { id: "openai/gpt-6.1-sol", surfaces: ["chat-completions", "responses"] } as never,
+      "chat-completions",
+    );
+    e2(r.ok && r.prepared.surface).toBe("responses");
   });
 });

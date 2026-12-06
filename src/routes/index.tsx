@@ -33,14 +33,17 @@ import { Button } from "@/components/ui/button";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { TemplateMenu } from "@/components/chat/template-menu";
+import { BatchResults, type BatchResultItem } from "@/components/chat/batch-results";
 import {
   PROTOCOL_LABELS,
   PROTOCOLS,
   appendReplyToRequestObject,
   detectRequestProtocol,
+  isRecord,
   parseJsonRequestText,
   type ProtocolId,
   type ProtocolMode,
+  type ParsedNativeRequest,
   type StreamEvent,
   type SurfaceId,
   type ToolCall,
@@ -148,6 +151,31 @@ function prettyMaybeJson(raw: string): string {
   }
 }
 
+async function readHttpError(res: Response): Promise<ErrorDetails> {
+  const rawText = await res.text();
+  let payload: UnknownRecord = {
+    error: { message: rawText || `HTTP ${res.status}`, status: res.status },
+  };
+  let message = rawText || `请求失败（HTTP ${res.status}）`;
+  let retryAfterMs: number | undefined;
+  try {
+    const parsedErr: unknown = JSON.parse(rawText);
+    if (isRecord(parsedErr)) {
+      payload = isRecord(parsedErr["error"]) ? parsedErr["error"] : parsedErr;
+      if (typeof parsedErr["message"] === "string") message = parsedErr["message"];
+      if (typeof parsedErr["retryAfterMs"] === "number") retryAfterMs = parsedErr["retryAfterMs"];
+    }
+  } catch {
+    // Keep the original non-JSON upstream error text.
+  }
+  return {
+    status: res.status,
+    message,
+    payload,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  };
+}
+
 function JsonWorkbenchPage() {
   const { data: modelData } = useSuspenseQuery(modelsQuery);
   const models = modelData.models;
@@ -169,39 +197,56 @@ function JsonWorkbenchPage() {
   const [usage, setUsage] = useState<UnknownRecord | null>(null);
   const [finishReason, setFinishReason] = useState<string | null>(null);
   const [errorDetails, setErrorDetails] = useState<ErrorDetails | null>(null);
+  const [batchResults, setBatchResults] = useState<BatchResultItem[]>([]);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const batchStoppedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startedAtRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      for (const controller of batchAbortRef.current.values()) controller.abort();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
 
   const parsed = useMemo(() => parseJsonRequestText(jsonText), [jsonText]);
+  const primaryRequest = useMemo<ParsedNativeRequest | undefined>(() => {
+    if (!parsed.ok) return undefined;
+    if ("requests" in parsed) return parsed.requests[0];
+    return {
+      payload: parsed.payload,
+      model: parsed.model,
+      stream: parsed.stream,
+      ...(parsed.explicitProtocol ? { explicitProtocol: parsed.explicitProtocol } : {}),
+    };
+  }, [parsed]);
   const matchedModel = useMemo(
-    () => (parsed.ok ? findModelMatch(models, parsed.model) : undefined),
-    [models, parsed],
+    () => (primaryRequest ? findModelMatch(models, primaryRequest.model) : undefined),
+    [models, primaryRequest],
   );
   const detected = useMemo(() => {
-    if (!parsed.ok) return null;
-    return detectRequestProtocol(parsed.payload, {
+    if (!primaryRequest) return null;
+    return detectRequestProtocol(primaryRequest.payload, {
       override: protocolMode,
       ...(matchedModel ? { modelSurfaces: matchedModel.surfaces } : {}),
     });
-  }, [parsed, protocolMode, matchedModel]);
+  }, [primaryRequest, protocolMode, matchedModel]);
 
   const busy = status === "connecting" || status === "streaming";
   const currentStreamFlag = parsed.ok ? parsed.stream : true;
 
   function clearResponse() {
     abortRef.current?.abort();
+    for (const controller of batchAbortRef.current.values()) controller.abort();
+    batchAbortRef.current.clear();
+    batchStoppedRef.current = false;
     setStatus("idle");
     setMeta(null);
     setTextOutput("");
@@ -212,11 +257,18 @@ function JsonWorkbenchPage() {
     setUsage(null);
     setFinishReason(null);
     setErrorDetails(null);
+    setBatchResults([]);
     setElapsedMs(null);
   }
 
   function updateJsonField(mutator: (obj: UnknownRecord) => void) {
     if (!parsed.ok) return;
+    if ("requests" in parsed) {
+      const clones = structuredClone(parsed.payload);
+      for (const clone of clones) mutator(clone);
+      setJsonText(JSON.stringify(clones, null, 2));
+      return;
+    }
     const clone: UnknownRecord = structuredClone(parsed.payload);
     mutator(clone);
     setJsonText(JSON.stringify(clone, null, 2));
@@ -266,9 +318,235 @@ function JsonWorkbenchPage() {
     }
   }
 
+  function stopAllRequests() {
+    batchStoppedRef.current = true;
+    abortRef.current?.abort();
+    for (const controller of batchAbortRef.current.values()) controller.abort();
+  }
+
+  async function sendBatchJsonRequest(requests: ParsedNativeRequest[]) {
+    batchStoppedRef.current = false;
+    batchAbortRef.current.clear();
+    setStatus("connecting");
+    setMeta(null);
+    setTextOutput("");
+    setThinkingOutput("");
+    setToolCalls([]);
+    setRawEvents([]);
+    setFinalResponse(null);
+    setUsage(null);
+    setFinishReason(null);
+    setErrorDetails(null);
+    setImportNotice(null);
+    startedAtRef.current = performance.now();
+    setElapsedMs(0);
+
+    const initialResults: BatchResultItem[] = requests.map((request, index) => {
+      const matched = findModelMatch(models, request.model);
+      const detectedRequest = detectRequestProtocol(request.payload, {
+        override: protocolMode,
+        ...(matched ? { modelSurfaces: matched.surfaces } : {}),
+      });
+      return {
+        requestId: `req_${index + 1}`,
+        index,
+        model: request.model,
+        protocol: detectedRequest.protocol,
+        status: "connecting",
+        textOutput: "",
+        thinkingOutput: "",
+        toolCalls: [],
+        rawEventCount: 0,
+        finalResponse: null,
+        elapsedMs: 0,
+      };
+    });
+    setBatchResults(initialResults);
+
+    const responses = new Map<string, UnknownRecord>();
+    const patchResult = (index: number, patch: Partial<BatchResultItem>) => {
+      setBatchResults((current) =>
+        current.map((item) => (item.index === index ? { ...item, ...patch } : item)),
+      );
+    };
+
+    const runRequest = async (request: ParsedNativeRequest, index: number) => {
+      const requestId = `req_${index + 1}`;
+      const controller = new AbortController();
+      batchAbortRef.current.set(requestId, controller);
+      let accText = "";
+      let accThinking = "";
+      let rawEventCount = 0;
+      let gotError = false;
+      const toolMap = new Map<number, StreamingToolCall>();
+
+      const recordEvent = (event: StreamEvent) => {
+        rawEventCount += 1;
+        setRawEvents((current) => [
+          ...current,
+          { requestId, requestIndex: index + 1, event },
+        ]);
+        patchResult(index, {
+          rawEventCount,
+          elapsedMs: Math.round(performance.now() - startedAtRef.current),
+        });
+      };
+
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ payload: request.payload, protocol: protocolMode }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          const details = await readHttpError(res);
+          responses.set(requestId, details.payload);
+          recordEvent({
+            t: "error",
+            message: details.message,
+            status: details.status,
+            ...(details.retryAfterMs !== undefined ? { retryAfterMs: details.retryAfterMs } : {}),
+            error: details.payload,
+          });
+          patchResult(index, {
+            status: "error",
+            errorDetails: details,
+            finalResponse: details.payload,
+          });
+          return;
+        }
+        if (!res.body) throw new Error("服务端未返回响应流。");
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        const processLine = (line: string) => {
+          if (!line.trim()) return;
+          const event = JSON.parse(line) as StreamEvent;
+          recordEvent(event);
+          setStatus("streaming");
+
+          if (event.t === "meta") {
+            patchResult(index, { surface: event.surface, bridged: event.bridged });
+          } else if (event.t === "text") {
+            accText += event.d;
+            patchResult(index, { status: "streaming", textOutput: accText });
+          } else if (event.t === "thinking") {
+            accThinking += event.d;
+            patchResult(index, { status: "streaming", thinkingOutput: accThinking });
+          } else if (event.t === "tool_call_delta") {
+            const existing = toolMap.get(event.index) ?? {
+              index: event.index,
+              id: event.id ?? "",
+              name: event.name ?? "",
+              arguments: "",
+              done: false,
+            };
+            if (event.id) existing.id = event.id;
+            if (event.name) existing.name = event.name;
+            if (event.argumentsDelta) existing.arguments += event.argumentsDelta;
+            toolMap.set(event.index, existing);
+            patchResult(index, {
+              status: "streaming",
+              toolCalls: [...toolMap.values()].sort((a, b) => a.index - b.index),
+            });
+          } else if (event.t === "tool_call") {
+            let targetIdx = [...toolMap.values()].find((tool) => tool.id === event.call.id)?.index;
+            if (targetIdx === undefined) targetIdx = toolMap.size;
+            toolMap.set(targetIdx, {
+              index: targetIdx,
+              id: event.call.id,
+              name: event.call.name,
+              arguments: event.call.arguments,
+              ...(event.call.thoughtSignature
+                ? { thoughtSignature: event.call.thoughtSignature }
+                : {}),
+              done: true,
+            });
+            patchResult(index, {
+              status: "streaming",
+              toolCalls: [...toolMap.values()].sort((a, b) => a.index - b.index),
+            });
+          } else if (event.t === "response") {
+            responses.set(requestId, event.response);
+            patchResult(index, { finalResponse: event.response });
+          } else if (event.t === "error") {
+            gotError = true;
+            const payload = event.error ?? {
+              error: { message: event.message, status: event.status ?? 500 },
+            };
+            responses.set(requestId, payload);
+            patchResult(index, {
+              status: "error",
+              finalResponse: payload,
+              errorDetails: {
+                status: event.status ?? 500,
+                message: event.message,
+                payload,
+              },
+            });
+          }
+        };
+
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) processLine(line);
+          setElapsedMs(Math.round(performance.now() - startedAtRef.current));
+        }
+        if (buffer.trim()) processLine(buffer);
+        patchResult(index, {
+          status: gotError ? "error" : "done",
+          elapsedMs: Math.round(performance.now() - startedAtRef.current),
+        });
+      } catch (err) {
+        const aborted = controller.signal.aborted;
+        const message = aborted
+          ? "请求已停止。"
+          : err instanceof Error && err.message
+            ? err.message
+            : "网络连接失败。";
+        const payload: UnknownRecord = {
+          error: {
+            message,
+            type: aborted ? "cancelled" : "network_error",
+            http_status: aborted ? 499 : 0,
+          },
+        };
+        responses.set(requestId, payload);
+        patchResult(index, {
+          status: aborted ? "aborted" : "error",
+          finalResponse: payload,
+          errorDetails: { status: aborted ? 499 : 0, message, payload },
+          elapsedMs: Math.round(performance.now() - startedAtRef.current),
+        });
+      } finally {
+        batchAbortRef.current.delete(requestId);
+      }
+    };
+
+    await Promise.all(requests.map((request, index) => runRequest(request, index)));
+    setFinalResponse({
+      responses: requests.map((_, index) => responses.get(`req_${index + 1}`) ?? null),
+    });
+    setElapsedMs(Math.round(performance.now() - startedAtRef.current));
+    setStatus(batchStoppedRef.current ? "aborted" : "done");
+  }
+
   async function sendJsonRequest() {
     if (busy || !parsed.ok) return;
+    if ("requests" in parsed) {
+      await sendBatchJsonRequest(parsed.requests);
+      return;
+    }
 
+    setBatchResults([]);
     setStatus("connecting");
     setMeta(null);
     setTextOutput("");
@@ -474,7 +752,7 @@ function JsonWorkbenchPage() {
   }
 
   function handleAppendReplyToJson() {
-    if (!parsed.ok) return;
+    if (!parsed.ok || "requests" in parsed) return;
     const protocol = meta?.protocol ?? detected?.protocol ?? "chat-completions";
     const calls: ToolCall[] = toolCalls.map((c) => ({
       id: c.id || `call_${c.index}`,
@@ -523,7 +801,12 @@ function JsonWorkbenchPage() {
   }
 
   const canAppendReply =
-    !busy && parsed.ok && (textOutput.length > 0 || toolCalls.length > 0) && status !== "error";
+    !busy &&
+    parsed.ok &&
+    !("requests" in parsed) &&
+    batchResults.length === 0 &&
+    (textOutput.length > 0 || toolCalls.length > 0) &&
+    status !== "error";
 
   const statusBadgeText: Record<RunStatus, string> = {
     idle: "就绪",
@@ -629,7 +912,13 @@ function JsonWorkbenchPage() {
             variant="ghost"
             size="sm"
             onClick={clearResponse}
-            disabled={status === "idle" && !textOutput && !errorDetails && rawEvents.length === 0}
+            disabled={
+              status === "idle" &&
+              !textOutput &&
+              !errorDetails &&
+              rawEvents.length === 0 &&
+              batchResults.length === 0
+            }
             aria-label="清空输出"
           >
             <RotateCcw className="size-4" />
@@ -655,7 +944,11 @@ function JsonWorkbenchPage() {
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <Braces className="size-4 shrink-0 text-primary" />
               <span className="text-xs font-semibold text-foreground">请求 JSON</span>
-              {detected ? (
+              {parsed.ok && "requests" in parsed ? (
+                <Badge variant="outline" className="font-mono text-[11px]">
+                  并发 {parsed.requests.length} 个请求
+                </Badge>
+              ) : detected ? (
                 <Badge variant="outline" className="font-mono text-[11px]" title={detected.reason}>
                   {protocolMode === "auto" ? "自动 → " : ""}
                   {PROTOCOL_LABELS[detected.protocol]}
@@ -748,7 +1041,10 @@ function JsonWorkbenchPage() {
                 </p>
               ) : (
                 <p className="truncate text-xs text-muted-foreground">
-                  {detected?.reason} · 按{" "}
+                  {parsed.ok && "requests" in parsed
+                    ? `${parsed.requests.length} 个请求将同时发送，各自独立识别协议并流式返回`
+                    : detected?.reason}{" "}
+                  · 按{" "}
                   <kbd className="rounded border px-1 font-mono text-[10px]">Ctrl/⌘ + Enter</kbd>{" "}
                   发送
                 </p>
@@ -760,7 +1056,7 @@ function JsonWorkbenchPage() {
                 type="button"
                 variant="destructive"
                 size="sm"
-                onClick={() => abortRef.current?.abort()}
+                onClick={stopAllRequests}
               >
                 <Square className="size-3.5" />
                 停止流式
@@ -838,7 +1134,13 @@ function JsonWorkbenchPage() {
               value="preview"
               className="mt-0 flex min-h-0 flex-1 flex-col overflow-y-auto p-4"
             >
-              {status === "idle" && !errorDetails && !textOutput && toolCalls.length === 0 && (
+              {batchResults.length > 0 && <BatchResults items={batchResults} />}
+
+              {status === "idle" &&
+                batchResults.length === 0 &&
+                !errorDetails &&
+                !textOutput &&
+                toolCalls.length === 0 && (
                 <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-muted-foreground">
                   <Sparkles className="size-8 opacity-40" />
                   <p className="text-sm font-medium text-foreground">等待发送原生 JSON 请求</p>
@@ -1011,7 +1313,11 @@ function JsonWorkbenchPage() {
           {/* Bottom Output Action Bar: Usage + Append to Next Turn JSON */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-3 py-2">
             <div className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
-              {usage ? `usage: ${JSON.stringify(usage)}` : "使用平台内置模型，按账号积分计费"}
+              {batchResults.length > 0
+                ? `并发请求: ${batchResults.filter((item) => item.status === "done").length}/${batchResults.length} 成功`
+                : usage
+                  ? `usage: ${JSON.stringify(usage)}`
+                  : "使用平台内置模型，按账号积分计费"}
             </div>
             {canAppendReply && (
               <Button

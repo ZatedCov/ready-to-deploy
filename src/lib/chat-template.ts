@@ -17,6 +17,7 @@ export const BUILTIN_PRESETS: Template[] = [
       {
         model: "openai/gpt-6.1-sol",
         stream: true,
+        reasoning_effort: "high",
         messages: [
           { role: "system", content: "你是严谨的技术助手，需要实时信息时优先调用工具。" },
           { role: "user", content: "帮我查一下北京和上海今天的天气。" },
@@ -50,6 +51,7 @@ export const BUILTIN_PRESETS: Template[] = [
       {
         model: "openai/gpt-6.1-sol",
         stream: true,
+        reasoning: { effort: "high", summary: "auto" },
         instructions: "你是天气助手，必须通过 get_weather 工具获取实时天气后再回答。",
         input: [{ role: "user", content: "北京今天天气怎么样？" }],
         tools: [
@@ -80,6 +82,8 @@ export const BUILTIN_PRESETS: Template[] = [
         model: "anthropic/claude-fable-5-1",
         max_tokens: 4096,
         stream: true,
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
         system: "你是严谨的工程助手，需要查询数据时调用工具。",
         messages: [{ role: "user", content: "查询订单 #A1024 的当前状态。" }],
         tools: [
@@ -137,6 +141,7 @@ export const BUILTIN_PRESETS: Template[] = [
         generationConfig: {
           temperature: 0.2,
           maxOutputTokens: 2048,
+          thinkingConfig: { thinkingLevel: "HIGH", includeThoughts: true },
         },
       },
       null,

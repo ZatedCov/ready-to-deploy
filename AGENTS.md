@@ -31,7 +31,6 @@ use the editor.
 
 ## Project rules
 
-- AI model calls live only in `src/routes/api/chat.ts` and `src/lib/models.*`, called by the chat workbench page (`src/routes/index.tsx`). Why: the workspace AI credential (`LOVABLE_API_KEY`, auto-injected by Lovable on sandbox & deploy — no manual Secrets needed) is for features inside this app; never add key-gated passthrough routes (e.g. `/v1/*`) that no screen calls.
-- The frontend accepts JSON-only native requests, auto-detects the protocol (OpenAI Chat Completions / Responses / Anthropic Messages / Google Gemini), and streams NDJSON events + structured protocol-native errors from `/api/chat`; models are picked at runtime from `listModels()`.
-- Conversation state stays in memory only (no database, no sign-in). Why: single-session workbench by design.
-- Quick deploy/verify commands are documented in `README.md` (`bun install`, `bunx ai-gateway generate`, `oj typecheck -b --noEmit`, `bun run test`, `bun run build`). Do not alter `@lovable.dev/ai-gateway` credential resolution.
+- AI model calls live only in `src/routes/api/chat.ts` and `src/lib/models.*`, called by the chat page. Why: the workspace AI credential is for features inside this app; never add key-gated passthrough routes (e.g. `/v1/*`) that no screen calls.
+- Chat streams plain text from `/api/chat`; the model is picked at runtime from `listModels()`. Why: the picker shows whatever the workspace catalog offers.
+- Conversation state stays in memory only (no database, no sign-in). Why: single-session chat by design.

@@ -131,6 +131,7 @@ function hasAnthropicSignals(payload: UnknownRecord): boolean {
   if (
     payload["system"] !== undefined ||
     payload["thinking"] !== undefined ||
+    payload["output_config"] !== undefined ||
     payload["stop_sequences"] !== undefined ||
     payload["anthropic_version"] !== undefined
   ) {
@@ -215,33 +216,29 @@ export function detectRequestProtocol(
   return { protocol: "chat-completions", reason: "默认 Chat Completions 协议" };
 }
 
+export type ParsedNativeRequest = {
+  payload: UnknownRecord;
+  model: string;
+  stream: boolean;
+  explicitProtocol?: ProtocolId;
+};
+
 export type ParsedJsonRequest =
+  | ({ ok: true } & ParsedNativeRequest)
   | {
       ok: true;
-      payload: UnknownRecord;
+      payload: UnknownRecord[];
+      requests: ParsedNativeRequest[];
       model: string;
       stream: boolean;
-      explicitProtocol?: ProtocolId;
     }
   | { ok: false; error: string };
 
-/** Strict JSON-only request parser and validator for the frontend editor. */
-export function parseJsonRequestText(text: string): ParsedJsonRequest {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return { ok: false, error: "请输入合法的 JSON 请求体" };
-  }
-
-  let raw: unknown;
-  try {
-    raw = JSON.parse(trimmed);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "语法错误";
-    return { ok: false, error: `JSON 格式错误：${detail}` };
-  }
-
+function validateNativeRequest(
+  raw: unknown,
+): { ok: true; request: ParsedNativeRequest } | { ok: false; error: string } {
   if (!isRecord(raw)) {
-    return { ok: false, error: "请求体必须是 JSON 对象（以 { 开头）" };
+    return { ok: false, error: "每个请求都必须是 JSON 对象（以 { 开头）" };
   }
 
   const model = raw["model"];
@@ -291,11 +288,52 @@ export function parseJsonRequestText(text: string): ParsedJsonRequest {
 
   return {
     ok: true,
-    payload: raw,
-    model: model.trim(),
-    stream: streamVal !== false,
-    ...(isProtocolId(explicit) ? { explicitProtocol: explicit } : {}),
+    request: {
+      payload: raw,
+      model: model.trim(),
+      stream: streamVal !== false,
+      ...(isProtocolId(explicit) ? { explicitProtocol: explicit } : {}),
+    },
   };
+}
+
+/** Strict JSON-only parser. A top-level array starts one concurrent request per item. */
+export function parseJsonRequestText(text: string): ParsedJsonRequest {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { ok: false, error: "请输入合法的 JSON 请求体或请求数组" };
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(trimmed);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "语法错误";
+    return { ok: false, error: `JSON 格式错误：${detail}` };
+  }
+
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return { ok: false, error: "请求数组不能为空" };
+    const requests: ParsedNativeRequest[] = [];
+    for (const [index, item] of raw.entries()) {
+      const validated = validateNativeRequest(item);
+      if (!validated.ok) {
+        return { ok: false, error: `第 ${index + 1} 个请求：${validated.error}` };
+      }
+      requests.push(validated.request);
+    }
+    return {
+      ok: true,
+      payload: requests.map((request) => request.payload),
+      requests,
+      model: requests[0]?.model ?? "",
+      stream: requests.every((request) => request.stream),
+    };
+  }
+
+  const validated = validateNativeRequest(raw);
+  if (!validated.ok) return validated;
+  return { ok: true, ...validated.request };
 }
 
 function safeParseJsonObject(raw: string): UnknownRecord {
