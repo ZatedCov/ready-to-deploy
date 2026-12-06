@@ -1,0 +1,8 @@
+[
+  {"capability":"code: chat UI (/, ai-elements, ui components, theme)","source":"code-archive","outcome":"migrate","status":"verified","next_action":"none"},
+  {"capability":"AI chat endpoint /api/chat + model list server function (Lovable AI Gateway SDK)","source":"code-archive","outcome":"migrate","status":"verified","next_action":"none"},
+  {"capability":"public endpoints /v1/* and /v1beta/* (OpenAI/Anthropic/Gemini-compatible passthrough gated by one shared key, hardcoded default in source)","source":"code-archive","outcome":"not migrated","status":"declined","next_action":"none: no interface in the app calls these routes; the AI gateway is only for features inside the app"},
+  {"capability":"hidden 'endpoints' dialog (triple-click title)","source":"code-archive","outcome":"not migrated","status":"declined","next_action":"none: only documents the omitted routes"},
+  {"capability":"schema / records / auth / storage / payments / email / schedules","source":"code-archive","outcome":"absent in source","status":"verified","next_action":"none"},
+  {"capability":"secrets","source":"code-archive","outcome":"LOVABLE_API_KEY provided by platform; GATEWAY_API_KEY not needed","status":"verified","next_action":"none"}
+]

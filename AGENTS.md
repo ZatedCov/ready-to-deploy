@@ -28,3 +28,9 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+
+- AI model calls live only in `src/routes/api/chat.ts` and `src/lib/models.*`, called by the chat page. Why: the workspace AI credential is for features inside this app; never add key-gated passthrough routes (e.g. `/v1/*`) that no screen calls.
+- Chat streams plain text from `/api/chat`; the model is picked at runtime from `listModels()`. Why: the picker shows whatever the workspace catalog offers.
+- Conversation state stays in memory only (no database, no sign-in). Why: single-session chat by design.
