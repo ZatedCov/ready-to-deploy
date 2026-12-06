@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ApiChatRouteImport } from './routes/api/chat'
 import { Route as ApiPublicChatRouteImport } from './routes/api/public/chat'
+import { Route as ApiPublicModelsRouteImport } from './routes/api/public/models'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -28,35 +29,44 @@ const ApiPublicChatRoute = ApiPublicChatRouteImport.update({
   path: '/api/public/chat',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPublicModelsRoute = ApiPublicModelsRouteImport.update({
+  id: '/api/public/models',
+  path: '/api/public/models',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRoute
   '/api/public/chat': typeof ApiPublicChatRoute
+  '/api/public/models': typeof ApiPublicModelsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRoute
   '/api/public/chat': typeof ApiPublicChatRoute
+  '/api/public/models': typeof ApiPublicModelsRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRoute
   '/api/public/chat': typeof ApiPublicChatRoute
+  '/api/public/models': typeof ApiPublicModelsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/api/chat' | '/api/public/chat'
+  fullPaths: '/' | '/api/chat' | '/api/public/chat' | '/api/public/models'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/api/chat' | '/api/public/chat'
-  id: '__root__' | '/' | '/api/chat' | '/api/public/chat'
+  to: '/' | '/api/chat' | '/api/public/chat' | '/api/public/models'
+  id: '__root__' | '/' | '/api/chat' | '/api/public/chat' | '/api/public/models'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ApiChatRoute: typeof ApiChatRoute
   ApiPublicChatRoute: typeof ApiPublicChatRoute
+  ApiPublicModelsRoute: typeof ApiPublicModelsRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -82,6 +92,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicChatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/models': {
+      id: '/api/public/models'
+      path: '/api/public/models'
+      fullPath: '/api/public/models'
+      preLoaderRoute: typeof ApiPublicModelsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -89,6 +106,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ApiChatRoute: ApiChatRoute,
   ApiPublicChatRoute: ApiPublicChatRoute,
+  ApiPublicModelsRoute: ApiPublicModelsRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -1,48 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { handleChatRequest } from "@/routes/api/chat";
 import { isRecord, type ProtocolMode, type UnknownRecord } from "@/lib/chat-types";
+import { ndjsonToNativeJson, ndjsonToNativeSse, wantsNativeFormat } from "@/lib/native-sse";
+import { authorizePublicApiRequest, PUBLIC_API_CORS_HEADERS } from "@/lib/public-api";
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key",
-};
-
-async function tokenMatches(actual: string, expected: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const [left, right] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(actual)),
-    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
-  ]);
-  const a = new Uint8Array(left);
-  const b = new Uint8Array(right);
-  let difference = 0;
-  for (let index = 0; index < a.length; index += 1) {
-    difference |= (a[index] ?? 0) ^ (b[index] ?? 0);
-  }
-  return difference === 0;
-}
-
-async function authorize(request: Request): Promise<Response | null> {
-  const expected = process.env["CHAT_API_KEY"];
-  if (!expected) {
-    return Response.json(
-      { error: { message: "CHAT_API_KEY 尚未配置。", type: "configuration_error" } },
-      { status: 503, headers: CORS_HEADERS },
-    );
-  }
-  const authorization = request.headers.get("Authorization");
-  const actual = authorization?.startsWith("Bearer ")
-    ? authorization.slice("Bearer ".length).trim()
-    : (request.headers.get("X-API-Key")?.trim() ?? "");
-  if (!actual || !(await tokenMatches(actual, expected))) {
-    return Response.json(
-      { error: { message: "请提供有效的 Bearer 接口密钥。", type: "authentication_error" } },
-      { status: 401, headers: CORS_HEADERS },
-    );
-  }
-  return null;
-}
+const CORS_HEADERS = PUBLIC_API_CORS_HEADERS;
 
 function downstreamRequest(url: string, payload: unknown, protocol: ProtocolMode, signal: AbortSignal) {
   return new Request(url, {
@@ -163,7 +125,7 @@ async function handleBatch(
 }
 
 export async function handlePublicChatRequest(request: Request): Promise<Response> {
-  const unauthorized = await authorize(request);
+  const unauthorized = await authorizePublicApiRequest(request);
   if (unauthorized) return unauthorized;
 
   let raw: unknown;
@@ -205,6 +167,19 @@ export async function handlePublicChatRequest(request: Request): Promise<Respons
   const response = await handleChatRequest(singleRequest);
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(CORS_HEADERS)) headers.set(name, value);
+  const contentType = headers.get("content-type") ?? "";
+  if (response.ok && wantsNativeFormat(request) && contentType.includes("ndjson")) {
+    const streaming = !(isRecord(raw) && raw["stream"] === false) && !(isRecord(raw) && isRecord(raw["payload"]) && raw["payload"]["stream"] === false);
+    if (streaming && response.body) {
+      headers.set("Content-Type", "text/event-stream; charset=utf-8");
+      headers.set("Cache-Control", "no-cache");
+      headers.set("X-Accel-Buffering", "no");
+      return new Response(ndjsonToNativeSse(response.body), { status: 200, headers });
+    }
+    const native = await ndjsonToNativeJson(await response.text());
+    headers.set("Content-Type", "application/json; charset=utf-8");
+    return new Response(JSON.stringify(native.json), { status: native.status, headers });
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

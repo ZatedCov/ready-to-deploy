@@ -15,3 +15,6 @@
 - [x] Expose an authenticated downstream API accepting one native JSON request or an optional array
 - [x] Let independent HTTP requests run concurrently, each with its own immediate streaming response
 - [x] Run optional array requests concurrently and stream each downstream event with its request ID
+- [x] Optional native SSE / native JSON output on /api/public/chat
+- [x] Write full downstream API documentation (docs/API.md) and link it from README
+- [ ] Commit and push to the user's GitHub repository
