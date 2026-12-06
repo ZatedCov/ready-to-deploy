@@ -27,3 +27,15 @@ export async function fetchChatModels(): Promise<ChatModelOption[]> {
       surfaces: m.supported_surfaces.filter(isChatSurface),
     }));
 }
+
+/** Matches a typed model ID: the exact catalog ID, or a bare name that only one vendor offers. */
+export function findChatModel(
+  models: ChatModelOption[],
+  requested: string,
+): ChatModelOption | undefined {
+  const id = requested.trim();
+  const exact = models.find((m) => m.id === id);
+  if (exact || id.includes("/")) return exact;
+  const bare = models.filter((m) => m.id.slice(m.id.indexOf("/") + 1) === id);
+  return bare.length === 1 ? bare[0] : undefined;
+}
