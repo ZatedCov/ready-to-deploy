@@ -1,120 +1,163 @@
-// A whole request (model, format, messages, tools) as one JSON document shaped like a
-// native Chat Completions request body. Used by the JSON view and by templates.
-import {
-  ROLES,
-  parseToolCallsValue,
-  parseToolsValue,
-  toNativeTools,
-  type ToolDef,
-  type WireMessage,
-} from "./chat-types";
+// Raw native JSON request templates for all four supported protocols.
+import { isRecord, parseJsonRequestText, type ProtocolId } from "./chat-types";
 
-export const SURFACES = ["chat-completions", "responses", "messages"] as const;
-export type SurfaceId = (typeof SURFACES)[number];
-
-export type ChatRequest = {
-  model: string;
-  surface?: SurfaceId;
-  messages: WireMessage[];
-  tools: ToolDef[];
+export type Template = {
+  id: string;
+  name: string;
+  protocol?: ProtocolId;
+  json: string;
 };
 
-export type Template = { id: string; name: string; request: ChatRequest };
+export const BUILTIN_PRESETS: Template[] = [
+  {
+    id: "preset-chat-completions",
+    name: "OpenAI Chat Completions（多角色 + 工具）",
+    protocol: "chat-completions",
+    json: JSON.stringify(
+      {
+        model: "openai/gpt-6.1-sol",
+        stream: true,
+        messages: [
+          { role: "system", content: "你是严谨的技术助手，需要实时信息时优先调用工具。" },
+          { role: "user", content: "帮我查一下北京和上海今天的天气。" },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "get_weather",
+              description: "查询指定城市的当前天气",
+              parameters: {
+                type: "object",
+                properties: {
+                  city: { type: "string", description: "城市名" },
+                },
+                required: ["city"],
+              },
+            },
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    id: "preset-responses",
+    name: "OpenAI Responses（原生 input + 工具）",
+    protocol: "responses",
+    json: JSON.stringify(
+      {
+        model: "openai/gpt-6.1-sol",
+        stream: true,
+        instructions: "你是天气助手，必须通过 get_weather 工具获取实时天气后再回答。",
+        input: [{ role: "user", content: "北京今天天气怎么样？" }],
+        tools: [
+          {
+            type: "function",
+            name: "get_weather",
+            description: "查询指定城市的当前天气",
+            parameters: {
+              type: "object",
+              properties: {
+                city: { type: "string", description: "城市名" },
+              },
+              required: ["city"],
+            },
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    id: "preset-anthropic",
+    name: "Anthropic Messages（原生 tool_use）",
+    protocol: "messages",
+    json: JSON.stringify(
+      {
+        model: "anthropic/claude-fable-5-1",
+        max_tokens: 4096,
+        stream: true,
+        system: "你是严谨的工程助手，需要查询数据时调用工具。",
+        messages: [{ role: "user", content: "查询订单 #A1024 的当前状态。" }],
+        tools: [
+          {
+            name: "query_order",
+            description: "按订单号查询状态",
+            input_schema: {
+              type: "object",
+              properties: {
+                order_id: { type: "string", description: "订单号" },
+              },
+              required: ["order_id"],
+            },
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    id: "preset-gemini",
+    name: "Google Gemini Native（contents + 工具）",
+    protocol: "gemini",
+    json: JSON.stringify(
+      {
+        model: "google/gemini-3.8-flash",
+        stream: true,
+        systemInstruction: {
+          parts: [{ text: "你是财经助手，需要实时行情时调用 get_quote。" }],
+        },
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: "帮我查一下 AAPL 最新报价。" }],
+          },
+        ],
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: "get_quote",
+                description: "查询股票实时报价",
+                parameters: {
+                  type: "OBJECT",
+                  properties: {
+                    symbol: { type: "STRING", description: "股票代码" },
+                  },
+                  required: ["symbol"],
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 2048,
+        },
+      },
+      null,
+      2,
+    ),
+  },
+];
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
-export function requestToObject(req: ChatRequest): Record<string, unknown> {
-  return {
-    model: req.model,
-    ...(req.surface ? { format: req.surface } : {}),
-    messages: req.messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-      ...(m.toolCalls?.length
-        ? {
-            tool_calls: m.toolCalls.map((c) => ({
-              id: c.id,
-              type: "function",
-              function: { name: c.name, arguments: c.arguments },
-            })),
-          }
-        : {}),
-      ...(m.role === "tool" ? { tool_call_id: m.toolCallId ?? "" } : {}),
-    })),
-    ...(req.tools.length ? { tools: toNativeTools(req.tools) } : {}),
-  };
-}
-
-export function requestToJson(req: ChatRequest): string {
-  return JSON.stringify(requestToObject(req), null, 2);
-}
-
-function contentToText(content: unknown): string | null {
-  if (typeof content === "string") return content;
-  if (content === null || content === undefined) return "";
-  if (Array.isArray(content)) {
-    // Native "content parts": keep the text parts.
-    return content
-      .map((part) => (isRecord(part) && typeof part["text"] === "string" ? part["text"] : ""))
-      .join("");
-  }
-  return null;
-}
-
-export function requestFromObject(raw: unknown): { request: ChatRequest } | { error: string } {
-  if (!isRecord(raw)) return { error: "请求必须是一个 JSON 对象" };
-  const model = raw["model"];
-  if (typeof model !== "string" || !model.trim()) return { error: "缺少 model" };
-  const format = raw["format"];
-  const surface = SURFACES.find((s) => s === format);
-  if (format !== undefined && !surface) {
-    return { error: `format 只能是 ${SURFACES.join(" / ")}` };
-  }
-  const rawMessages = raw["messages"];
-  if (!Array.isArray(rawMessages)) return { error: "messages 必须是数组" };
-  const messages: WireMessage[] = [];
-  for (const [i, item] of rawMessages.entries()) {
-    if (!isRecord(item)) return { error: `messages[${i}] 必须是对象` };
-    const role = ROLES.find((r) => r === item["role"]);
-    if (!role) return { error: `messages[${i}].role 只能是 ${ROLES.join(" / ")}` };
-    const content = contentToText(item["content"]);
-    if (content === null) return { error: `messages[${i}].content 必须是文本` };
-    const msg: WireMessage = { role, content };
-    if (role === "assistant" && item["tool_calls"] !== undefined) {
-      const parsed = parseToolCallsValue(item["tool_calls"]);
-      if ("error" in parsed) return { error: `messages[${i}]：${parsed.error}` };
-      if (parsed.calls.length) msg.toolCalls = parsed.calls;
-    }
-    if (role === "tool") {
-      const id = item["tool_call_id"];
-      if (typeof id === "string" && id) msg.toolCallId = id;
-    }
-    messages.push(msg);
-  }
-  let tools: ToolDef[] = [];
-  if (raw["tools"] !== undefined && raw["tools"] !== null) {
-    const parsed = parseToolsValue(raw["tools"]);
-    if ("error" in parsed) return parsed;
-    tools = parsed.tools;
-  }
-  return { request: { model: model.trim(), ...(surface ? { surface } : {}), messages, tools } };
-}
-
-export function requestFromJson(text: string): { request: ChatRequest } | { error: string } {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    return { error: "不是合法的 JSON" };
-  }
-  return requestFromObject(raw);
-}
+export const DEFAULT_JSON_DRAFT = BUILTIN_PRESETS[0]?.json ?? "{}";
 
 export function templatesToJson(templates: Template[]): string {
   return JSON.stringify(
-    templates.map((t) => ({ name: t.name, request: requestToObject(t.request) })),
+    templates.map((t) => {
+      let parsed: unknown = t.json;
+      try {
+        parsed = JSON.parse(t.json);
+      } catch {
+        // Keep raw string if invalid
+      }
+      return { name: t.name, request: parsed };
+    }),
     null,
     2,
   );
@@ -133,40 +176,17 @@ export function templatesFromJson(
   const list = Array.isArray(raw) ? raw : [raw];
   const templates: Template[] = [];
   for (const [i, item] of list.entries()) {
-    if (!isRecord(item)) return { error: `第 ${i + 1} 个模板格式不对` };
-    // A bare request body is accepted too.
+    if (!isRecord(item)) return { error: `第 ${i + 1} 个模板必须是 JSON 对象` };
     const body = isRecord(item["request"]) ? item["request"] : item;
-    const parsed = requestFromObject(body);
-    if ("error" in parsed) return { error: `第 ${i + 1} 个模板：${parsed.error}` };
+    const formatted = JSON.stringify(body, null, 2);
+    const validated = parseJsonRequestText(formatted);
+    if (!validated.ok) return { error: `第 ${i + 1} 个模板：${validated.error}` };
     const name = item["name"];
     templates.push({
       id: newId(),
       name: typeof name === "string" && name.trim() ? name.trim() : `导入的模板 ${i + 1}`,
-      request: parsed.request,
+      json: formatted,
     });
   }
   return { templates };
 }
-
-export const EXAMPLE_TEMPLATE: Omit<Template, "id"> = {
-  name: "示例：工具调用",
-  request: {
-    model: "openai/gpt-6.1-sol",
-    surface: "responses",
-    messages: [
-      { role: "system", content: "你是天气助手。需要天气数据时调用 get_weather。" },
-      { role: "user", content: "北京今天天气怎么样？" },
-    ],
-    tools: [
-      {
-        name: "get_weather",
-        description: "查询指定城市的当前天气",
-        parameters: {
-          type: "object",
-          properties: { city: { type: "string", description: "城市名" } },
-          required: ["city"],
-        },
-      },
-    ],
-  },
-};

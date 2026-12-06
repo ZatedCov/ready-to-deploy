@@ -1,6 +1,19 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  ArrowUp,
+  Braces,
+  Check,
+  Copy,
+  CornerDownLeft,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Wand2,
+  Wrench,
+} from "lucide-react";
 import { getChatModels } from "@/lib/models.functions";
 import {
   Select,
@@ -11,36 +24,35 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ArrowUp, Braces, MessagesSquare, Plus, RotateCcw, Square } from "lucide-react";
-import {
-  Conversation,
-  ConversationContent,
-  ConversationEmptyState,
-  ConversationScrollButton,
-} from "@/components/ai-elements/conversation";
-import { MessageRow, RoleSelect, type ChatMessage } from "@/components/chat/message-row";
-import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
+import { MessageResponse } from "@/components/ai-elements/message";
+import { Shimmer } from "@/components/ai-elements/shimmer";
 import { TemplateMenu } from "@/components/chat/template-menu";
 import {
-  formatTools,
-  parseToolsJson,
-  type Role,
+  PROTOCOL_LABELS,
+  PROTOCOLS,
+  appendReplyToRequestObject,
+  detectRequestProtocol,
+  parseJsonRequestText,
+  type ProtocolId,
+  type ProtocolMode,
   type StreamEvent,
+  type SurfaceId,
   type ToolCall,
+  type UnknownRecord,
 } from "@/lib/chat-types";
 import {
-  EXAMPLE_TEMPLATE,
-  SURFACES,
-  requestFromJson,
-  requestToJson,
+  BUILTIN_PRESETS,
+  DEFAULT_JSON_DRAFT,
   templatesFromJson,
   templatesToJson,
-  type ChatRequest,
   type Template,
 } from "@/lib/chat-template";
-import { Shimmer } from "@/components/ai-elements/shimmer";
-import { Button } from "@/components/ui/button";
 
 const modelsQuery = queryOptions({
   queryKey: ["chat-models"],
@@ -48,27 +60,22 @@ const modelsQuery = queryOptions({
   staleTime: 5 * 60 * 1000,
 });
 
-const SURFACE_LABELS: Record<string, string> = {
-  "chat-completions": "Chat Completions",
-  responses: "Responses",
-  messages: "Messages",
-};
-
-const DEFAULT_MODEL = "openai/gpt-6.1-sol";
-
 export const Route = createFileRoute("/")({
   loader: ({ context }) => context.queryClient.ensureQueryData(modelsQuery),
   head: () => ({
     meta: [
-      { title: "小怪 · AI 对话" },
-      { name: "description", content: "和小怪聊天：直接、具体的 AI 助手。" },
-      { property: "og:title", content: "小怪 · AI 对话" },
-      { property: "og:description", content: "和小怪聊天：直接、具体的 AI 助手。" },
+      { title: "小怪 · 原生 JSON 对话工作台" },
+      { name: "description", content: "纯 JSON 请求与实时流式响应工作台，自动识别四大原生协议。" },
+      { property: "og:title", content: "小怪 · 原生 JSON 对话工作台" },
+      {
+        property: "og:description",
+        content: "纯 JSON 请求与实时流式响应工作台，自动识别四大原生协议。",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  component: ChatPage,
+  component: JsonWorkbenchPage,
 });
 
 function Mascot({ className = "" }: { className?: string }) {
@@ -91,229 +98,407 @@ function Mascot({ className = "" }: { className?: string }) {
   );
 }
 
-type Status = "ready" | "submitted" | "streaming";
+type RunStatus = "idle" | "connecting" | "streaming" | "done" | "aborted" | "error";
 
-const CUSTOM = "__custom__";
-const TOOLS_PLACEHOLDER = `[
-  {
-    "type": "function",
-    "function": {
-      "name": "get_weather",
-      "description": "查询城市天气",
-      "parameters": {
-        "type": "object",
-        "properties": { "city": { "type": "string" } },
-        "required": ["city"]
-      }
-    }
-  }
-]`;
+type ResponseMeta = {
+  model: string;
+  protocol: ProtocolId;
+  surface: SurfaceId;
+  bridged: boolean;
+  stream: boolean;
+};
 
-/** Bare names resolve only when exactly one vendor offers them, as the server does. */
-function findModel<T extends { id: string }>(models: T[], requested: string): T | undefined {
-  const id = requested.trim();
-  const exact = models.find((m) => m.id === id);
-  if (exact || id.includes("/")) return exact;
-  const bare = models.filter((m) => m.id.slice(m.id.indexOf("/") + 1) === id);
+type ErrorDetails = {
+  status: number;
+  message: string;
+  retryAfterMs?: number;
+  payload: UnknownRecord;
+};
+
+type StreamingToolCall = {
+  index: number;
+  id: string;
+  name: string;
+  arguments: string;
+  thoughtSignature?: string;
+  done: boolean;
+};
+
+function findModelMatch<T extends { id: string }>(models: T[], requested: string): T | undefined {
+  const trimmed = requested.trim();
+  const normalized = trimmed.startsWith("models/") ? trimmed.slice("models/".length) : trimmed;
+  if (!normalized) return undefined;
+  const exact = models.find((m) => m.id === normalized);
+  if (exact) return exact;
+  const lower = normalized.toLowerCase();
+  const exactCI = models.find((m) => m.id.toLowerCase() === lower);
+  if (exactCI || normalized.includes("/")) return exactCI;
+  const bare = models.filter((m) => {
+    const slash = m.id.indexOf("/");
+    return slash !== -1 && m.id.slice(slash + 1).toLowerCase() === lower;
+  });
   return bare.length === 1 ? bare[0] : undefined;
 }
 
-/** The first tool call in the history that no tool message has answered yet. */
-function nextPendingCallId(messages: ChatMessage[]): string {
-  const answered = new Set(messages.map((m) => m.toolCallId).filter(Boolean));
-  for (const m of messages) {
-    for (const c of m.toolCalls ?? []) if (!answered.has(c.id)) return c.id;
+function prettyMaybeJson(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
   }
-  return "";
 }
 
-function ChatPage() {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [status, setStatus] = useState<Status>("ready");
-  const [notice, setNotice] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+function JsonWorkbenchPage() {
   const { data: modelData } = useSuspenseQuery(modelsQuery);
   const models = modelData.models;
+  const vendors = useMemo(() => [...new Set(models.map((m) => m.ownedBy))], [models]);
 
-  const [picked, setPicked] = useState<string>("");
-  const [customModel, setCustomModel] = useState("");
+  const [jsonText, setJsonText] = useState<string>(DEFAULT_JSON_DRAFT);
+  const [protocolMode, setProtocolMode] = useState<ProtocolMode>("auto");
+  const [templates, setTemplates] = useState<Template[]>(BUILTIN_PRESETS);
+  const [outputTab, setOutputTab] = useState<"preview" | "stream" | "json">("preview");
+
+  // Streaming / response state
+  const [status, setStatus] = useState<RunStatus>("idle");
+  const [meta, setMeta] = useState<ResponseMeta | null>(null);
+  const [textOutput, setTextOutput] = useState("");
+  const [thinkingOutput, setThinkingOutput] = useState("");
+  const [toolCalls, setToolCalls] = useState<StreamingToolCall[]>([]);
+  const [rawEvents, setRawEvents] = useState<UnknownRecord[]>([]);
+  const [finalResponse, setFinalResponse] = useState<UnknownRecord | null>(null);
+  const [usage, setUsage] = useState<UnknownRecord | null>(null);
+  const [finishReason, setFinishReason] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<ErrorDetails | null>(null);
+  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startedAtRef = useRef<number>(0);
+
   useEffect(() => {
-    if (models.length && picked !== CUSTOM && !models.some((m) => m.id === picked)) {
-      setPicked(models.find((m) => m.id === DEFAULT_MODEL)?.id ?? models[0]?.id ?? "");
-    }
-  }, [models, picked]);
-  const isCustom = picked === CUSTOM;
-  const model = isCustom ? customModel.trim() : picked;
-  const surfaces = findModel(models, model)?.surfaces ?? [];
-  const [surface, setSurface] = useState<string>("");
-  useEffect(() => {
-    if (surfaces.length && !surfaces.includes(surface as never)) setSurface(surfaces[0] ?? "");
-  }, [surfaces, surface]);
-  const vendors = [...new Set(models.map((m) => m.ownedBy))];
-
-  const [role, setRole] = useState<Role>("user");
-  const [text, setText] = useState("");
-  const [toolCallId, setToolCallId] = useState("");
-  const [toolsOpen, setToolsOpen] = useState(false);
-  const [toolsText, setToolsText] = useState("");
-  const parsedTools = parseToolsJson(toolsText);
-  const toolsError = "error" in parsedTools ? parsedTools.error : null;
-  const toolCount = "tools" in parsedTools ? parsedTools.tools.length : 0;
-
-  const busy = status !== "ready";
-
-  const [view, setView] = useState<"chat" | "json">("chat");
-  const [jsonDraft, setJsonDraft] = useState("");
-  const [jsonError, setJsonError] = useState<string | null>(null);
-  const [templates, setTemplates] = useState<Template[]>([{ ...EXAMPLE_TEMPLATE, id: "example" }]);
-
-  /** The request as it stands in the interface. */
-  function currentRequest(history: ChatMessage[]): ChatRequest {
-    const sf = SURFACES.find((x) => x === surface && surfaces.includes(x));
-    return {
-      model,
-      ...(sf ? { surface: sf } : {}),
-      messages: history.map(({ id: _id, ...rest }) => rest),
-      tools: "tools" in parsedTools ? parsedTools.tools : [],
+    return () => {
+      abortRef.current?.abort();
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
+  }, []);
+
+  const parsed = useMemo(() => parseJsonRequestText(jsonText), [jsonText]);
+  const matchedModel = useMemo(
+    () => (parsed.ok ? findModelMatch(models, parsed.model) : undefined),
+    [models, parsed],
+  );
+  const detected = useMemo(() => {
+    if (!parsed.ok) return null;
+    return detectRequestProtocol(parsed.payload, {
+      override: protocolMode,
+      ...(matchedModel ? { modelSurfaces: matchedModel.surfaces } : {}),
+    });
+  }, [parsed, protocolMode, matchedModel]);
+
+  const busy = status === "connecting" || status === "streaming";
+  const currentStreamFlag = parsed.ok ? parsed.stream : true;
+
+  function clearResponse() {
+    abortRef.current?.abort();
+    setStatus("idle");
+    setMeta(null);
+    setTextOutput("");
+    setThinkingOutput("");
+    setToolCalls([]);
+    setRawEvents([]);
+    setFinalResponse(null);
+    setUsage(null);
+    setFinishReason(null);
+    setErrorDetails(null);
+    setElapsedMs(null);
   }
 
-  /** Loads a whole request into the interface and returns its messages with ids. */
-  function applyRequest(req: ChatRequest): ChatMessage[] {
-    const known = models.find((m) => m.id === req.model);
-    if (known) {
-      setPicked(known.id);
+  function updateJsonField(mutator: (obj: UnknownRecord) => void) {
+    if (!parsed.ok) return;
+    const clone: UnknownRecord = structuredClone(parsed.payload);
+    mutator(clone);
+    setJsonText(JSON.stringify(clone, null, 2));
+  }
+
+  function handleModelPick(nextModelId: string) {
+    if (!nextModelId) return;
+    if (parsed.ok) {
+      updateJsonField((obj) => {
+        obj["model"] = nextModelId;
+      });
     } else {
-      setPicked(CUSTOM);
-      setCustomModel(req.model);
+      setJsonText(
+        JSON.stringify(
+          {
+            model: nextModelId,
+            stream: true,
+            messages: [{ role: "user", content: "" }],
+          },
+          null,
+          2,
+        ),
+      );
     }
-    if (req.surface) setSurface(req.surface);
-    setToolsText(req.tools.length ? formatTools(req.tools) : "");
-    if (req.tools.length) setToolsOpen(true);
-    const history = req.messages.map((m) => ({ ...m, id: crypto.randomUUID() }));
-    setMessages(history);
-    setNotice(null);
-    const pending = nextPendingCallId(history);
-    setRole(pending ? "tool" : "user");
-    setToolCallId(pending);
-    return history;
   }
 
-  async function run(history: ChatMessage[], req: ChatRequest = currentRequest(history)) {
-    if (!req.model) return;
-    const assistantId = crypto.randomUUID();
-    setNotice(null);
-    setStatus("submitted");
+  function handleStreamToggle(checked: boolean) {
+    if (!parsed.ok) return;
+    updateJsonField((obj) => {
+      obj["stream"] = checked;
+    });
+  }
+
+  function formatEditorJson() {
+    if (!parsed.ok) return;
+    setJsonText(JSON.stringify(parsed.payload, null, 2));
+  }
+
+  async function copyText(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  }
+
+  async function sendJsonRequest() {
+    if (busy || !parsed.ok) return;
+
+    setStatus("connecting");
+    setMeta(null);
+    setTextOutput("");
+    setThinkingOutput("");
+    setToolCalls([]);
+    setRawEvents([]);
+    setFinalResponse(null);
+    setUsage(null);
+    setFinishReason(null);
+    setErrorDetails(null);
+    setImportNotice(null);
+    startedAtRef.current = performance.now();
+    setElapsedMs(0);
+
     const controller = new AbortController();
     abortRef.current = controller;
-    let content = "";
-    const calls: ToolCall[] = [];
-    const render = () => {
-      const reply: ChatMessage = { id: assistantId, role: "assistant", content };
-      if (calls.length) reply.toolCalls = [...calls];
-      setMessages([...history, reply]);
+
+    let accText = "";
+    let accThinking = "";
+    const toolMap = new Map<number, StreamingToolCall>();
+    const rawList: UnknownRecord[] = [];
+    let gotError = false;
+
+    const syncTools = () => {
+      setToolCalls([...toolMap.values()].sort((a, b) => a.index - b.index));
     };
+
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: req.model,
-          ...(req.surface ? { surface: req.surface } : {}),
-          messages: req.messages,
-          ...(req.tools.length ? { tools: req.tools } : {}),
+          payload: parsed.payload,
+          protocol: protocolMode,
         }),
         signal: controller.signal,
       });
-      if (!res.ok || !res.body) {
-        throw new Error(res.status === 400 ? await res.text() : "网络出错了，请稍后再试。");
+
+      if (!res.ok) {
+        const rawText = await res.text();
+        let errJson: UnknownRecord = {
+          error: { message: rawText || `HTTP ${res.status}`, status: res.status },
+        };
+        let message = rawText || `请求失败（HTTP ${res.status}）`;
+        let retryAfterMs: number | undefined;
+        try {
+          const parsedErr: unknown = JSON.parse(rawText);
+          if (parsedErr && typeof parsedErr === "object" && !Array.isArray(parsedErr)) {
+            const rec = parsedErr as UnknownRecord;
+            if (typeof rec["message"] === "string") message = rec["message"];
+            if (typeof rec["retryAfterMs"] === "number") retryAfterMs = rec["retryAfterMs"];
+            if (rec["error"] && typeof rec["error"] === "object" && !Array.isArray(rec["error"])) {
+              errJson = rec["error"] as UnknownRecord;
+            } else {
+              errJson = rec;
+            }
+          }
+        } catch {
+          // Keep plain text fallback
+        }
+        setErrorDetails({
+          status: res.status,
+          message,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          payload: errJson,
+        });
+        setFinalResponse(errJson);
+        setElapsedMs(Math.round(performance.now() - startedAtRef.current));
+        setStatus("error");
+        return;
       }
+
+      if (!res.body) {
+        throw new Error("服务端未返回响应流。");
+      }
+
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      let failure: string | null = null;
+
+      const processLine = (line: string) => {
+        if (!line.trim()) return;
+        const event = JSON.parse(line) as StreamEvent;
+        if (event.t === "meta") {
+          setMeta({
+            model: event.model,
+            protocol: event.protocol,
+            surface: event.surface,
+            bridged: event.bridged,
+            stream: event.stream,
+          });
+        } else if (event.t === "raw") {
+          rawList.push(event.event);
+          setRawEvents([...rawList]);
+        } else if (event.t === "text") {
+          accText += event.d;
+          setTextOutput(accText);
+          setStatus("streaming");
+        } else if (event.t === "thinking") {
+          accThinking += event.d;
+          setThinkingOutput(accThinking);
+          setStatus("streaming");
+        } else if (event.t === "tool_call_delta") {
+          const existing = toolMap.get(event.index) ?? {
+            index: event.index,
+            id: event.id ?? "",
+            name: event.name ?? "",
+            arguments: "",
+            done: false,
+          };
+          if (event.id) existing.id = event.id;
+          if (event.name) existing.name = event.name;
+          if (event.argumentsDelta) existing.arguments += event.argumentsDelta;
+          toolMap.set(event.index, existing);
+          syncTools();
+          setStatus("streaming");
+        } else if (event.t === "tool_call") {
+          let targetIdx = [...toolMap.values()].find((t) => t.id === event.call.id)?.index;
+          if (targetIdx === undefined) targetIdx = toolMap.size;
+          toolMap.set(targetIdx, {
+            index: targetIdx,
+            id: event.call.id,
+            name: event.call.name,
+            arguments: event.call.arguments,
+            ...(event.call.thoughtSignature
+              ? { thoughtSignature: event.call.thoughtSignature }
+              : {}),
+            done: true,
+          });
+          syncTools();
+          setStatus("streaming");
+        } else if (event.t === "usage") {
+          setUsage(event.usage);
+        } else if (event.t === "response") {
+          setFinalResponse(event.response);
+        } else if (event.t === "done") {
+          if (event.finishReason) setFinishReason(event.finishReason);
+        } else if (event.t === "error") {
+          gotError = true;
+          const errPayload = event.error ?? {
+            error: { message: event.message, status: event.status ?? 500 },
+          };
+          setErrorDetails({
+            status: event.status ?? 500,
+            message: event.message,
+            ...(event.retryAfterMs !== undefined ? { retryAfterMs: event.retryAfterMs } : {}),
+            payload: errPayload,
+          });
+          setFinalResponse(errPayload);
+          setStatus("error");
+        }
+      };
+
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line) continue;
-          const event = JSON.parse(line) as StreamEvent;
-          if (event.t === "text") content += event.d;
-          else if (event.t === "tool_call") calls.push(event.call);
-          else failure = event.message;
-        }
-        if (content || calls.length) {
-          setStatus("streaming");
-          render();
-        }
+        for (const line of lines) processLine(line);
+        setElapsedMs(Math.round(performance.now() - startedAtRef.current));
       }
-      if (failure) setNotice(failure);
-      else if (!content && !calls.length) setNotice("模型没有返回内容。");
-      // After a tool call, the natural next message is the tool's result.
-      const firstCall = calls[0];
-      if (firstCall) {
-        setRole("tool");
-        setToolCallId(firstCall.id);
-      }
+      if (buffer.trim()) processLine(buffer);
+
+      setElapsedMs(Math.round(performance.now() - startedAtRef.current));
+      if (!gotError) setStatus("done");
     } catch (err) {
-      if (!controller.signal.aborted) {
-        setNotice(err instanceof Error && err.message ? err.message : "网络出错了，请稍后再试。");
+      setElapsedMs(Math.round(performance.now() - startedAtRef.current));
+      if (controller.signal.aborted) {
+        setStatus("aborted");
+      } else {
+        const message = err instanceof Error && err.message ? err.message : "网络连接失败。";
+        const errPayload: UnknownRecord = {
+          error: { message, type: "network_error", http_status: 0 },
+        };
+        setErrorDetails({ status: 0, message, payload: errPayload });
+        setFinalResponse(errPayload);
+        setStatus("error");
       }
     } finally {
       abortRef.current = null;
-      setStatus("ready");
     }
   }
 
-  /** Builds the composer's message, or null when there is nothing to add. */
-  function draftMessage(): ChatMessage | null {
-    if (!text.trim()) return null;
-    const msg: ChatMessage = { id: crypto.randomUUID(), role, content: text.trim() };
-    if (role === "tool" && toolCallId.trim()) msg.toolCallId = toolCallId.trim();
-    return msg;
-  }
-
-  function afterAdd(history: ChatMessage[]) {
-    setText("");
-    if (role === "tool") {
-      const next = nextPendingCallId(history);
-      setToolCallId(next);
-      if (!next) setRole("user");
+  function handleEditorKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void sendJsonRequest();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const start = target.selectionStart;
+      const end = target.selectionEnd;
+      const updated = `${jsonText.slice(0, start)}  ${jsonText.slice(end)}`;
+      setJsonText(updated);
+      requestAnimationFrame(() => {
+        target.selectionStart = start + 2;
+        target.selectionEnd = start + 2;
+      });
     }
   }
 
-  function addOnly() {
-    const msg = draftMessage();
-    if (!msg || busy) return;
-    const history = [...messages, msg];
-    setMessages(history);
-    afterAdd(history);
-  }
-
-  function openJson() {
-    setJsonDraft(requestToJson(currentRequest(messages)));
-    setJsonError(null);
-    setView("json");
-  }
-
-  /** Applies the JSON view's text; returns the request and its messages, or null when invalid. */
-  function applyJson(): { req: ChatRequest; history: ChatMessage[] } | null {
-    const parsed = requestFromJson(jsonDraft);
-    if ("error" in parsed) {
-      setJsonError(parsed.error);
-      return null;
-    }
-    setJsonError(null);
-    return { req: parsed.request, history: applyRequest(parsed.request) };
+  function handleAppendReplyToJson() {
+    if (!parsed.ok) return;
+    const protocol = meta?.protocol ?? detected?.protocol ?? "chat-completions";
+    const calls: ToolCall[] = toolCalls.map((c) => ({
+      id: c.id || `call_${c.index}`,
+      name: c.name,
+      arguments: c.arguments || "{}",
+      ...(c.thoughtSignature ? { thoughtSignature: c.thoughtSignature } : {}),
+    }));
+    const nextObj = appendReplyToRequestObject(
+      parsed.payload,
+      { text: textOutput, toolCalls: calls },
+      protocol,
+    );
+    setJsonText(JSON.stringify(nextObj, null, 2));
   }
 
   function saveTemplate(name: string) {
     setTemplates((prev) => [
       ...prev,
-      { id: crypto.randomUUID(), name, request: currentRequest(messages) },
+      {
+        id: crypto.randomUUID(),
+        name,
+        ...(detected?.protocol ? { protocol: detected.protocol } : {}),
+        json: parsed.ok ? JSON.stringify(parsed.payload, null, 2) : jsonText,
+      },
     ]);
   }
 
@@ -322,337 +507,527 @@ function ChatPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "xiaoguai-templates.json";
+    a.download = "xiaoguai-json-templates.json";
     a.click();
     URL.revokeObjectURL(url);
   }
 
   async function importTemplates(file: File) {
-    const parsed = templatesFromJson(await file.text(), () => crypto.randomUUID());
-    if ("error" in parsed) {
-      setNotice(parsed.error);
+    const res = templatesFromJson(await file.text(), () => crypto.randomUUID());
+    if ("error" in res) {
+      setImportNotice(res.error);
       return;
     }
-    setTemplates((prev) => [...prev, ...parsed.templates]);
+    setImportNotice(null);
+    setTemplates((prev) => [...prev, ...res.templates]);
   }
 
-  function send() {
-    if (busy) return;
-    if (view === "json") {
-      const applied = applyJson();
-      if (!applied || !applied.history.length) return;
-      setView("chat");
-      void run(applied.history, applied.req);
-      return;
-    }
-    if (!model || toolsError) return;
-    const msg = draftMessage();
-    const history = msg ? [...messages, msg] : messages;
-    if (!history.length) return;
-    if (msg) {
-      setMessages(history);
-      afterAdd(history);
-    }
-    void run(history);
-  }
+  const canAppendReply =
+    !busy && parsed.ok && (textOutput.length > 0 || toolCalls.length > 0) && status !== "error";
 
-  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      send();
-    }
-  }
-
-  function reset() {
-    abortRef.current?.abort();
-    setMessages([]);
-    setNotice(null);
-    setRole("user");
-    setToolCallId("");
-  }
+  const statusBadgeText: Record<RunStatus, string> = {
+    idle: "就绪",
+    connecting: "连接中…",
+    streaming: "流式传输中…",
+    done: "已完成",
+    aborted: "已停止",
+    error: errorDetails?.status ? `HTTP ${errorDetails.status}` : "请求错误",
+  };
 
   return (
     <div className="flex h-dvh flex-col bg-background">
-      <header className="flex items-center justify-between border-b border-border px-4 py-3 sm:px-6">
+      {/* Top Toolbar */}
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5 sm:px-5">
         <div className="flex min-w-0 items-center gap-2.5">
-          <Mascot className="size-8 shrink-0" />
-          <h1 className="truncate font-display text-lg font-bold tracking-tight text-foreground">
-            小怪
-          </h1>
+          <Mascot className="size-7 shrink-0" />
+          <div className="flex items-center gap-2">
+            <h1 className="truncate font-display text-base font-bold tracking-tight text-foreground">
+              小怪
+            </h1>
+            <Badge variant="secondary" className="font-mono text-[11px]">
+              JSON 原生协议
+            </Badge>
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          <Button
-            variant={view === "json" ? "secondary" : "ghost"}
-            size="sm"
-            disabled={busy}
-            aria-pressed={view === "json"}
-            onClick={() => (view === "json" ? setView("chat") : openJson())}
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Model quick selector (syncs "model" in JSON) */}
+          <Select
+            value={matchedModel?.id ?? ""}
+            onValueChange={handleModelPick}
+            disabled={busy || models.length === 0}
           >
-            {view === "json" ? (
-              <MessagesSquare className="size-4" />
-            ) : (
-              <Braces className="size-4" />
-            )}
-            {view === "json" ? "返回对话" : "JSON"}
-          </Button>
+            <SelectTrigger
+              aria-label="快捷填入模型"
+              className="h-8 w-48 max-w-[45vw] font-mono text-xs"
+            >
+              <SelectValue placeholder={modelData.error ?? "选择模型写入 JSON"} />
+            </SelectTrigger>
+            <SelectContent>
+              {vendors.map((v) => (
+                <SelectGroup key={v}>
+                  <SelectLabel className="capitalize">{v}</SelectLabel>
+                  {models
+                    .filter((m) => m.ownedBy === v)
+                    .map((m) => (
+                      <SelectItem key={m.id} value={m.id} className="font-mono text-xs">
+                        {m.id}
+                      </SelectItem>
+                    ))}
+                </SelectGroup>
+              ))}
+            </SelectContent>
+          </Select>
+
+          {/* Protocol auto / manual selector */}
+          <Select
+            value={protocolMode}
+            onValueChange={(v) => setProtocolMode(v as ProtocolMode)}
+            disabled={busy}
+          >
+            <SelectTrigger aria-label="协议模式" className="h-8 w-44 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">自动识别协议</SelectItem>
+              {PROTOCOLS.map((p) => (
+                <SelectItem key={p} value={p} className="text-xs">
+                  {PROTOCOL_LABELS[p]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          {/* Stream toggle */}
+          <div className="flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1">
+            <Switch
+              id="stream-toggle"
+              checked={currentStreamFlag}
+              onCheckedChange={handleStreamToggle}
+              disabled={busy || !parsed.ok}
+            />
+            <Label htmlFor="stream-toggle" className="cursor-pointer text-xs">
+              流式
+            </Label>
+          </div>
+
           <TemplateMenu
             templates={templates}
             disabled={busy}
             onLoad={(t) => {
-              applyRequest(t.request);
-              setView("chat");
+              setJsonText(t.json);
+              setProtocolMode("auto");
+              setImportNotice(null);
             }}
             onSave={saveTemplate}
             onDelete={(id) => setTemplates((prev) => prev.filter((t) => t.id !== id))}
             onExport={exportTemplates}
             onImport={(file) => void importTemplates(file)}
           />
+
           <Button
             variant="ghost"
             size="sm"
-            onClick={reset}
-            disabled={messages.length === 0}
-            aria-label="清空对话"
+            onClick={clearResponse}
+            disabled={status === "idle" && !textOutput && !errorDetails && rawEvents.length === 0}
+            aria-label="清空输出"
           >
             <RotateCcw className="size-4" />
-            <span className="hidden sm:inline">清空对话</span>
+            <span className="hidden sm:inline">清空输出</span>
           </Button>
         </div>
       </header>
 
-      {view === "json" ? (
-        <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-2 px-4 py-4 sm:px-6">
-          <p className="text-xs text-muted-foreground">
-            整段请求，写法和原生接口的请求体一样：model、messages（含
-            tool_calls、tool_call_id）、tools。format 可选 chat-completions / responses / messages。
-          </p>
-          <Textarea
-            aria-label="请求 JSON"
-            value={jsonDraft}
-            onChange={(e) => setJsonDraft(e.target.value)}
-            spellCheck={false}
-            className="min-h-0 flex-1 resize-none font-mono text-xs"
-          />
-          {jsonError && (
-            <p role="alert" className="text-xs text-destructive">
-              {jsonError}
-            </p>
-          )}
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                if (applyJson()) setView("chat");
-              }}
-            >
-              应用到对话
-            </Button>
-            <Button size="sm" onClick={send}>
-              <ArrowUp className="size-4" />
-              发送请求
-            </Button>
-          </div>
+      {importNotice && (
+        <div
+          role="alert"
+          className="border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs text-destructive"
+        >
+          ⚠️ {importNotice}
         </div>
-      ) : (
-        <>
-          <Conversation className="flex-1">
-            <ConversationContent className="mx-auto w-full max-w-3xl gap-2.5">
-              {messages.length === 0 ? (
-                <ConversationEmptyState
-                  icon={<Mascot className="size-20" />}
-                  title="小怪在。👋"
-                  description="直接提问，或先添加 system、assistant、tool 消息再发送。每条消息的角色和内容都能改。"
-                />
+      )}
+
+      {/* Main Split Workbench */}
+      <main className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+        {/* Left Pane: Strict JSON Input Editor */}
+        <section className="flex min-h-0 flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <Braces className="size-4 shrink-0 text-primary" />
+              <span className="text-xs font-semibold text-foreground">请求 JSON</span>
+              {detected ? (
+                <Badge variant="outline" className="font-mono text-[11px]" title={detected.reason}>
+                  {protocolMode === "auto" ? "自动 → " : ""}
+                  {PROTOCOL_LABELS[detected.protocol]}
+                </Badge>
               ) : (
-                messages.map((m, i) => (
-                  <MessageRow
-                    key={m.id}
-                    message={m}
-                    index={i}
-                    disabled={busy}
-                    onChange={(next) =>
-                      setMessages((prev) => prev.map((x) => (x.id === next.id ? next : x)))
-                    }
-                    onDelete={() => setMessages((prev) => prev.filter((x) => x.id !== m.id))}
-                  />
-                ))
+                <Badge variant="destructive" className="text-[11px]">
+                  JSON 无效
+                </Badge>
               )}
-              {status === "submitted" && (
-                <div className="px-3 py-2 text-sm">
-                  <Shimmer>小怪正在思考…</Shimmer>
-                </div>
+              {parsed.ok && matchedModel && (
+                <span className="hidden font-mono text-[11px] text-muted-foreground xl:inline">
+                  [{matchedModel.surfaces.join(" / ")}]
+                </span>
               )}
-              {notice && (
-                <p
-                  role="alert"
-                  className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
-                >
-                  ⚠️ {notice}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={formatEditorJson}
+                disabled={!parsed.ok || busy}
+              >
+                <Wand2 className="size-3.5" />
+                格式化
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => void copyText("req", jsonText)}
+              >
+                {copiedKey === "req" ? (
+                  <>
+                    <Check className="size-3.5" />
+                    已复制
+                  </>
+                ) : (
+                  <>
+                    <Copy className="size-3.5" />
+                    复制
+                  </>
+                )}
+              </Button>
+            </div>
+          </div>
+
+          {/* Quick native protocol preset pills */}
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-border px-3 py-1.5">
+            <span className="text-[11px] text-muted-foreground">示例模板：</span>
+            {BUILTIN_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setJsonText(preset.json);
+                  setProtocolMode("auto");
+                }}
+                className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+              >
+                {preset.protocol}
+              </button>
+            ))}
+          </div>
+
+          {/* JSON-only Editor */}
+          <div className="relative flex min-h-0 flex-1 flex-col p-3">
+            <Textarea
+              aria-label="请求 JSON 输入"
+              value={jsonText}
+              onChange={(e) => setJsonText(e.target.value)}
+              onKeyDown={handleEditorKeyDown}
+              disabled={busy}
+              spellCheck={false}
+              placeholder='仅支持标准 JSON 输入，例如 {"model":"openai/gpt-6.1-sol","stream":true,"messages":[{"role":"user","content":"你好"}]}'
+              className="min-h-[220px] flex-1 resize-none font-mono text-xs leading-relaxed"
+            />
+          </div>
+
+          {/* Validation + Send Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-3 py-2">
+            <div className="min-w-0 flex-1">
+              {!parsed.ok ? (
+                <p role="alert" className="truncate text-xs text-destructive">
+                  ⚠️ {parsed.error}
+                </p>
+              ) : (
+                <p className="truncate text-xs text-muted-foreground">
+                  {detected?.reason} · 按{" "}
+                  <kbd className="rounded border px-1 font-mono text-[10px]">Ctrl/⌘ + Enter</kbd>{" "}
+                  发送
                 </p>
               )}
-            </ConversationContent>
-            <ConversationScrollButton />
-          </Conversation>
+            </div>
 
-          <div className="mx-auto w-full max-w-3xl px-4 pb-4 sm:px-6">
-            <div className="rounded-xl border border-input bg-card shadow-xs focus-within:ring-3 focus-within:ring-ring/40">
-              {toolsOpen && (
-                <div className="border-b border-border p-2">
-                  <Textarea
-                    aria-label="tools（JSON）"
-                    value={toolsText}
-                    onChange={(e) => setToolsText(e.target.value)}
-                    placeholder={TOOLS_PLACEHOLDER}
-                    rows={8}
-                    spellCheck={false}
-                    className="max-h-64 resize-y border-none font-mono text-xs shadow-none focus-visible:ring-0"
-                  />
-                  {toolsError && <p className="px-3 pb-1 text-xs text-destructive">{toolsError}</p>}
-                </div>
-              )}
-              <div className="flex items-center gap-2 px-2 pt-2">
-                <RoleSelect value={role} onChange={setRole} disabled={busy} label="新消息的角色" />
-                {role === "tool" && (
-                  <Input
-                    aria-label="tool_call_id"
-                    placeholder="tool_call_id"
-                    value={toolCallId}
-                    onChange={(e) => setToolCallId(e.target.value)}
-                    className="h-7 min-w-0 flex-1 font-mono text-xs"
-                  />
-                )}
-              </div>
-              <Textarea
-                aria-label="消息内容"
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={role === "tool" ? "填写工具的返回结果…" : "和小怪说点什么…"}
-                rows={2}
-                autoFocus
-                className="max-h-48 min-h-14 resize-none border-none bg-transparent shadow-none focus-visible:ring-0"
-              />
-              <div className="flex flex-wrap items-center gap-1 px-2 pb-2">
-                <Select
-                  value={picked}
-                  // Radix can emit "" when the select re-renders while disabled; ignore it so the choice sticks.
-                  onValueChange={(v) => {
-                    if (v) setPicked(v);
-                  }}
-                  disabled={busy}
+            {busy ? (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => abortRef.current?.abort()}
+              >
+                <Square className="size-3.5" />
+                停止流式
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void sendJsonRequest()}
+                disabled={!parsed.ok}
+              >
+                <ArrowUp className="size-4" />
+                发送 JSON
+              </Button>
+            )}
+          </div>
+        </section>
+
+        {/* Right Pane: Real-time Streaming Output + Error Passback */}
+        <section className="flex min-h-0 flex-col">
+          <Tabs
+            value={outputTab}
+            onValueChange={(v) => setOutputTab(v as "preview" | "stream" | "json")}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-1.5">
+              <TabsList className="h-8">
+                <TabsTrigger value="preview" className="text-xs">
+                  实时预览
+                </TabsTrigger>
+                <TabsTrigger value="stream" className="text-xs">
+                  流式事件 ({rawEvents.length})
+                </TabsTrigger>
+                <TabsTrigger value="json" className="text-xs">
+                  完整 JSON
+                </TabsTrigger>
+              </TabsList>
+
+              <div className="flex items-center gap-1.5">
+                <Badge
+                  variant={
+                    status === "error"
+                      ? "destructive"
+                      : status === "streaming" || status === "connecting"
+                        ? "default"
+                        : "secondary"
+                  }
+                  className="font-mono text-[11px]"
                 >
-                  <SelectTrigger
-                    aria-label="选择模型"
-                    className="h-8 w-auto max-w-[45%] border-none bg-transparent text-xs shadow-none"
-                  >
-                    <SelectValue placeholder={modelData.error ?? "暂无可用模型"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={CUSTOM}>自定义模型…</SelectItem>
-                    {vendors.map((v) => (
-                      <SelectGroup key={v}>
-                        <SelectLabel className="capitalize">{v}</SelectLabel>
-                        {models
-                          .filter((m) => m.ownedBy === v)
-                          .map((m) => (
-                            <SelectItem key={m.id} value={m.id}>
-                              {m.name}
-                            </SelectItem>
-                          ))}
-                      </SelectGroup>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {isCustom && (
-                  <Input
-                    aria-label="自定义模型 ID"
-                    placeholder="模型 ID，如 openai/gpt-6.1-sol"
-                    value={customModel}
-                    onChange={(e) => setCustomModel(e.target.value)}
-                    disabled={busy}
-                    className="h-8 w-56 max-w-full font-mono text-xs"
-                  />
-                )}
-                {surfaces.length > 1 && (
-                  <Select
-                    value={surface}
-                    onValueChange={(v) => {
-                      if (v) setSurface(v);
-                    }}
-                    disabled={busy}
-                  >
-                    <SelectTrigger
-                      aria-label="选择接口格式"
-                      className="h-8 w-auto border-none bg-transparent text-xs shadow-none"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {surfaces.map((sf) => (
-                        <SelectItem key={sf} value={sf}>
-                          {SURFACE_LABELS[sf]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-expanded={toolsOpen}
-                  onClick={() => setToolsOpen((o) => !o)}
-                  className="h-8 px-2 font-mono text-xs"
-                >
-                  tools{toolCount ? ` (${toolCount})` : ""}
-                </Button>
-                <div className="flex-1" />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={addOnly}
-                  disabled={busy || !text.trim()}
-                  className="h-8 px-2 text-xs"
-                >
-                  <Plus className="size-3.5" />
-                  仅添加
-                </Button>
-                {busy ? (
-                  <Button
-                    type="button"
-                    size="icon"
-                    className="size-8"
-                    aria-label="停止回答"
-                    onClick={() => abortRef.current?.abort()}
-                  >
-                    <Square className="size-3.5" />
-                  </Button>
-                ) : (
-                  <Button
-                    type="button"
-                    size="icon"
-                    className="size-8"
-                    aria-label="发送"
-                    onClick={send}
-                    disabled={
-                      !model || Boolean(toolsError) || (!text.trim() && messages.length === 0)
-                    }
-                  >
-                    <ArrowUp className="size-4" />
-                  </Button>
+                  {statusBadgeText[status]}
+                </Badge>
+                {elapsedMs !== null && (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {elapsedMs >= 1000 ? `${(elapsedMs / 1000).toFixed(2)}s` : `${elapsedMs}ms`}
+                  </span>
                 )}
               </div>
             </div>
-            <p className="mt-2 text-center text-xs text-muted-foreground">
-              {busy
-                ? "点击方块按钮可停止回答"
-                : "回车发送并调用模型；“仅添加”只把消息放进对话。使用平台内置模型，按账号积分计费"}
-            </p>
+
+            {/* Meta bar */}
+            {meta && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-muted/15 px-3 py-1.5 font-mono text-[11px] text-muted-foreground">
+                <span>model: {meta.model}</span>
+                <span>protocol: {meta.protocol}</span>
+                <span>
+                  surface: {meta.surface}
+                  {meta.bridged ? " (bridged)" : " (native)"}
+                </span>
+                {finishReason && <span>finish: {finishReason}</span>}
+              </div>
+            )}
+
+            {/* Tab 1: Live Preview */}
+            <TabsContent
+              value="preview"
+              className="mt-0 flex min-h-0 flex-1 flex-col overflow-y-auto p-4"
+            >
+              {status === "idle" && !errorDetails && !textOutput && toolCalls.length === 0 && (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-muted-foreground">
+                  <Sparkles className="size-8 opacity-40" />
+                  <p className="text-sm font-medium text-foreground">等待发送原生 JSON 请求</p>
+                  <p className="max-w-sm text-xs">
+                    直接粘贴 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 或 Google
+                    Gemini 原生 JSON，系统自动匹配协议并实时流式回传结果与结构化错误。
+                  </p>
+                </div>
+              )}
+
+              {status === "connecting" && (
+                <div className="py-2 text-sm">
+                  <Shimmer>正在连接模型并等待首个流式分片…</Shimmer>
+                </div>
+              )}
+
+              {/* Structured Error Passback */}
+              {errorDetails && (
+                <div
+                  role="alert"
+                  className="mb-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm font-medium text-destructive">
+                      <AlertCircle className="size-4 shrink-0" />
+                      <span>
+                        {errorDetails.status > 0 ? `[HTTP ${errorDetails.status}] ` : ""}
+                        {errorDetails.message}
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      onClick={() =>
+                        void copyText("err", JSON.stringify(errorDetails.payload, null, 2))
+                      }
+                    >
+                      {copiedKey === "err" ? "已复制" : "复制错误 JSON"}
+                    </Button>
+                  </div>
+                  {errorDetails.retryAfterMs !== undefined && (
+                    <p className="mt-1 font-mono text-xs text-muted-foreground">
+                      Retry-After: {Math.ceil(errorDetails.retryAfterMs / 1000)}s
+                    </p>
+                  )}
+                  <pre className="mt-2 max-h-64 overflow-auto rounded bg-background/80 p-2.5 font-mono text-xs text-destructive">
+                    {JSON.stringify(errorDetails.payload, null, 2)}
+                  </pre>
+                </div>
+              )}
+
+              {/* Thinking / Reasoning live block */}
+              {thinkingOutput && (
+                <details open className="mb-3 rounded-lg border border-border bg-muted/30 p-3">
+                  <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground">
+                    思考过程（Reasoning / Thinking）
+                  </summary>
+                  <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
+                    {thinkingOutput}
+                  </pre>
+                </details>
+              )}
+
+              {/* Live Streaming Text */}
+              {textOutput && (
+                <div className="mb-3 text-sm">
+                  <MessageResponse>{textOutput}</MessageResponse>
+                </div>
+              )}
+
+              {/* Live Streaming Tool Calls */}
+              {toolCalls.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Wrench className="size-3.5 text-primary" />
+                    <span>工具调用（{toolCalls.length}）</span>
+                  </div>
+                  {toolCalls.map((tc) => (
+                    <div
+                      key={`${tc.index}-${tc.id}`}
+                      className="rounded-lg border border-border bg-card p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-mono text-xs">
+                          <Badge variant="outline">{tc.name || "…"}</Badge>
+                          {tc.id && <span className="text-muted-foreground">id: {tc.id}</span>}
+                        </div>
+                        <Badge variant={tc.done ? "secondary" : "default"} className="text-[10px]">
+                          {tc.done ? "完成" : "流式参数…"}
+                        </Badge>
+                      </div>
+                      <pre className="mt-2 overflow-x-auto rounded bg-muted p-2 font-mono text-xs">
+                        {prettyMaybeJson(tc.arguments || "{}")}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </TabsContent>
+
+            {/* Tab 2: Raw Streaming Events */}
+            <TabsContent
+              value="stream"
+              className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
+                <span className="text-xs text-muted-foreground">
+                  实时原生流式分片（共 {rawEvents.length} 条）
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-xs"
+                  disabled={rawEvents.length === 0}
+                  onClick={() =>
+                    void copyText(
+                      "raw",
+                      rawEvents.map((e) => `data: ${JSON.stringify(e)}`).join("\n\n"),
+                    )
+                  }
+                >
+                  {copiedKey === "raw" ? "已复制" : "复制全部 SSE"}
+                </Button>
+              </div>
+              <div className="flex-1 space-y-2 overflow-y-auto p-3 font-mono text-xs">
+                {rawEvents.length === 0 ? (
+                  <p className="text-muted-foreground">暂无流式事件。</p>
+                ) : (
+                  rawEvents.map((ev, i) => (
+                    <pre
+                      key={i}
+                      className="overflow-x-auto rounded border border-border bg-muted/40 p-2 text-[11px]"
+                    >
+                      <span className="mr-2 select-none text-muted-foreground">#{i + 1}</span>
+                      {JSON.stringify(ev)}
+                    </pre>
+                  ))
+                )}
+              </div>
+            </TabsContent>
+
+            {/* Tab 3: Complete Native JSON Response / Error */}
+            <TabsContent value="json" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
+                <span className="text-xs text-muted-foreground">
+                  {status === "error" ? "原生错误响应 JSON" : "完整原生响应 JSON"}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-xs"
+                  disabled={!finalResponse}
+                  onClick={() => void copyText("final", JSON.stringify(finalResponse, null, 2))}
+                >
+                  {copiedKey === "final" ? "已复制" : "复制 JSON"}
+                </Button>
+              </div>
+              <pre className="flex-1 overflow-auto p-3 font-mono text-xs">
+                {finalResponse
+                  ? JSON.stringify(finalResponse, null, 2)
+                  : "发送请求后将在此显示完整响应 JSON。"}
+              </pre>
+            </TabsContent>
+          </Tabs>
+
+          {/* Bottom Output Action Bar: Usage + Append to Next Turn JSON */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-3 py-2">
+            <div className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
+              {usage ? `usage: ${JSON.stringify(usage)}` : "使用平台内置模型，按账号积分计费"}
+            </div>
+            {canAppendReply && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={handleAppendReplyToJson}
+              >
+                <CornerDownLeft className="size-3.5" />
+                追加回复到请求 JSON（续写下一轮）
+              </Button>
+            )}
           </div>
-        </>
-      )}
+        </section>
+      </main>
     </div>
   );
 }

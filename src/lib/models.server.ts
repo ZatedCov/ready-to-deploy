@@ -2,9 +2,15 @@ import { listModels } from "@lovable.dev/ai-gateway";
 
 export const CHAT_SURFACES = ["chat-completions", "responses", "messages"] as const;
 export type ChatSurface = (typeof CHAT_SURFACES)[number];
-export type ChatModelOption = { id: string; name: string; ownedBy: string; surfaces: ChatSurface[] };
+export type ChatModelOption = {
+  id: string;
+  name: string;
+  ownedBy: string;
+  surfaces: ChatSurface[];
+};
 
-const isChatSurface = (s: string): s is ChatSurface => (CHAT_SURFACES as readonly string[]).includes(s);
+const isChatSurface = (s: string): s is ChatSurface =>
+  (CHAT_SURFACES as readonly string[]).includes(s);
 
 /** Live list of non-deprecated text chat models on the chat-completions, responses or messages surface. */
 export async function fetchChatModels(): Promise<ChatModelOption[]> {
@@ -15,9 +21,7 @@ export async function fetchChatModels(): Promise<ChatModelOption[]> {
       return (
         m.supported_surfaces.some(isChatSurface) &&
         !m.deprecated &&
-        Array.isArray(output) &&
-        output.includes("text") &&
-        output.every((o) => o === "text" || o === "search")
+        (!Array.isArray(output) || output.includes("text"))
       );
     })
     .map((m) => ({
@@ -28,14 +32,36 @@ export async function fetchChatModels(): Promise<ChatModelOption[]> {
     }));
 }
 
-/** Matches a typed model ID: the exact catalog ID, or a bare name that only one vendor offers. */
+/** Matches a typed model ID: exact catalog ID, preferred-provider prefix, or unique bare suffix. */
 export function findChatModel(
   models: ChatModelOption[],
   requested: string,
+  preferredProvider?: string,
 ): ChatModelOption | undefined {
-  const id = requested.trim();
-  const exact = models.find((m) => m.id === id);
-  if (exact || id.includes("/")) return exact;
-  const bare = models.filter((m) => m.id.slice(m.id.indexOf("/") + 1) === id);
-  return bare.length === 1 ? bare[0] : undefined;
+  const trimmed = requested.trim();
+  const normalized = trimmed.startsWith("models/") ? trimmed.slice("models/".length) : trimmed;
+  if (!normalized) return undefined;
+
+  const exact = models.find((m) => m.id === normalized);
+  if (exact) return exact;
+
+  const lower = normalized.toLowerCase();
+  if (preferredProvider && !normalized.includes("/")) {
+    const prefixed = `${preferredProvider}/${normalized}`.toLowerCase();
+    const byPref = models.find((m) => m.id.toLowerCase() === prefixed);
+    if (byPref) return byPref;
+  }
+
+  const exactCI = models.find((m) => m.id.toLowerCase() === lower);
+  if (exactCI || normalized.includes("/")) return exactCI;
+
+  const bare = models.filter((m) => {
+    const slash = m.id.indexOf("/");
+    return slash !== -1 && m.id.slice(slash + 1).toLowerCase() === lower;
+  });
+  if (bare.length === 1) return bare[0];
+  if (bare.length > 1 && preferredProvider) {
+    return bare.find((m) => m.id.toLowerCase().startsWith(`${preferredProvider.toLowerCase()}/`));
+  }
+  return undefined;
 }

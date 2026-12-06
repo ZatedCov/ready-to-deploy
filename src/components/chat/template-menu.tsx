@@ -57,8 +57,8 @@ export function TemplateMenu({
             模板
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-64">
-          <DropdownMenuLabel>对话模板</DropdownMenuLabel>
+        <DropdownMenuContent align="end" className="w-72">
+          <DropdownMenuLabel>JSON 请求模板</DropdownMenuLabel>
           {templates.length === 0 && (
             <p className="px-2 py-1.5 text-xs text-muted-foreground">还没有模板</p>
           )}
@@ -82,7 +82,7 @@ export function TemplateMenu({
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => setSaveOpen(true)}>
             <Save className="size-4" />
-            把当前对话存为模板…
+            把当前 JSON 存为模板…
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={onExport} disabled={templates.length === 0}>
             <Download className="size-4" />
@@ -111,10 +111,9 @@ export function TemplateMenu({
       <Dialog open={saveOpen} onOpenChange={setSaveOpen}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>存为模板</DialogTitle>
+            <DialogTitle>存为 JSON 模板</DialogTitle>
             <DialogDescription>
-              会保存当前的模型、接口格式、全部消息和
-              tools。刷新页面后模板会清空，需要长期保留请导出。
+              保存当前编辑器中的完整原生 JSON 请求。刷新页面后模板会清空，需要长期保留请导出。
             </DialogDescription>
           </DialogHeader>
           <Input

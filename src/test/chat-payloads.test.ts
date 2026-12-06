@@ -1,102 +1,515 @@
-import { describe, expect, it } from "vitest";
-import { parseToolsJson, type WireMessage } from "@/lib/chat-types";
-import { toAnthropicMessages, toChatMessages, toResponsesInput } from "@/lib/chat-payloads";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RateLimitError, type GatewayStream, type ModelInfo } from "@lovable.dev/ai-gateway";
 
-const history: WireMessage[] = [
-  { role: "system", content: "只说英文" },
-  { role: "user", content: "北京天气？" },
+const mocks = vi.hoisted(() => ({
+  listModels: vi.fn(),
+  generateChatCompletion: vi.fn(),
+  streamChatCompletion: vi.fn(),
+  generateResponse: vi.fn(),
+  streamResponse: vi.fn(),
+  generateMessage: vi.fn(),
+  streamMessage: vi.fn(),
+}));
+
+vi.mock("@lovable.dev/ai-gateway", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@lovable.dev/ai-gateway")>();
+  return {
+    ...actual,
+    listModels: mocks.listModels,
+    generateChatCompletion: mocks.generateChatCompletion,
+    streamChatCompletion: mocks.streamChatCompletion,
+    generateResponse: mocks.generateResponse,
+    streamResponse: mocks.streamResponse,
+    generateMessage: mocks.generateMessage,
+    streamMessage: mocks.streamMessage,
+  };
+});
+
+import {
+  appendReplyToRequestObject,
+  detectRequestProtocol,
+  parseJsonRequestText,
+  type StreamEvent,
+} from "@/lib/chat-types";
+import {
+  geminiRequestToChatPayload,
+  openAIChatToAnthropicPayload,
+  openAIChatToResponsesPayload,
+  prepareUpstreamCall,
+} from "@/lib/chat-payloads";
+import { templatesFromJson, templatesToJson, BUILTIN_PRESETS } from "@/lib/chat-template";
+import { handleChatRequest } from "@/routes/api/chat";
+
+const MOCK_MODELS: ModelInfo[] = [
   {
-    role: "assistant",
-    content: "",
-    toolCalls: [{ id: "call_1", name: "get_weather", arguments: '{"city":"北京"}' }],
+    id: "openai/gpt-6.1-sol",
+    name: "GPT 6.1 Sol",
+    owned_by: "openai",
+    deprecated: false,
+    modalities: { output: ["text"] },
+    supported_surfaces: ["chat-completions", "responses"],
   },
-  { role: "tool", content: "晴 25°C", toolCallId: "call_1" },
+  {
+    id: "openai/gpt-5.5-pro",
+    name: "GPT 5.5 Pro",
+    owned_by: "openai",
+    deprecated: false,
+    modalities: { output: ["text"] },
+    supported_surfaces: ["responses"],
+  },
+  {
+    id: "anthropic/claude-fable-5-1",
+    name: "Claude Fable 5.1",
+    owned_by: "anthropic",
+    deprecated: false,
+    modalities: { output: ["text"] },
+    supported_surfaces: ["messages"],
+  },
+  {
+    id: "google/gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    owned_by: "google",
+    deprecated: false,
+    modalities: { output: ["text"] },
+    supported_surfaces: ["chat-completions"],
+  },
 ];
 
-describe("multi-role conversation reaches each API format", () => {
-  it("keeps all four roles for Chat Completions", () => {
-    const out = toChatMessages(history);
-    expect(out.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool"]);
-    expect(out[2]).toMatchObject({ content: null, tool_calls: [{ id: "call_1" }] });
-    expect(out[3]).toEqual({ role: "tool", tool_call_id: "call_1", content: "晴 25°C" });
+function makeStream<T>(events: T[], failAfter?: Error): GatewayStream<T> {
+  return {
+    runId: "run_test",
+    async *[Symbol.asyncIterator]() {
+      for (const e of events) yield e;
+      if (failAfter) throw failAfter;
+    },
+    toResponse() {
+      return new Response("", { status: 200 });
+    },
+  };
+}
+
+async function readNdjson(res: Response): Promise<StreamEvent[]> {
+  const text = await res.text();
+  return text
+    .split("\n")
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l) as StreamEvent);
+}
+
+describe("Strict JSON-only validation & automatic protocol detection", () => {
+  it("rejects plain text and malformed JSON", () => {
+    expect(parseJsonRequestText("你好，帮我查天气").ok).toBe(false);
+    expect(parseJsonRequestText("[]").ok).toBe(false);
+    expect(parseJsonRequestText('{"messages":[]}').ok).toBe(false);
+    expect(parseJsonRequestText('{"model":"openai/gpt-6.1-sol"}').ok).toBe(false);
+    expect(
+      parseJsonRequestText('{"model":"openai/gpt-6.1-sol","messages":[],"stream":"yes"}').ok,
+    ).toBe(false);
   });
 
-  it("turns tool calls and results into Responses items", () => {
-    const { instructions, input } = toResponsesInput(history);
-    expect(instructions).toBe("只说英文");
-    expect(input.slice(1)).toEqual([
+  it("auto-detects all four native protocols accurately", () => {
+    expect(
+      detectRequestProtocol({
+        model: "openai/gpt-6.1-sol",
+        messages: [{ role: "user", content: "hi" }],
+      }).protocol,
+    ).toBe("chat-completions");
+
+    expect(
+      detectRequestProtocol({
+        model: "openai/gpt-6.1-sol",
+        instructions: "sys",
+        input: [{ role: "user", content: "hi" }],
+      }).protocol,
+    ).toBe("responses");
+
+    expect(
+      detectRequestProtocol({
+        model: "anthropic/claude-fable-5-1",
+        system: "sys",
+        messages: [{ role: "user", content: "hi" }],
+      }).protocol,
+    ).toBe("messages");
+
+    expect(
+      detectRequestProtocol({
+        model: "anthropic/claude-fable-5-1",
+        max_tokens: 1024,
+        messages: [{ role: "user", content: "hi" }],
+      }).protocol,
+    ).toBe("messages");
+
+    expect(
+      detectRequestProtocol({
+        model: "anthropic/claude-fable-5-1",
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "hi" },
+        ],
+        tools: [{ type: "function", function: { name: "f", parameters: { type: "object" } } }],
+      }).protocol,
+    ).toBe("chat-completions");
+
+    expect(
+      detectRequestProtocol({
+        model: "google/gemini-3.8-flash",
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      }).protocol,
+    ).toBe("gemini");
+  });
+});
+
+describe("Gateway-native payload preparation (zero forced system prompt)", () => {
+  it("preserves exact native fields without injecting a default system prompt", () => {
+    const res = prepareUpstreamCall(
       {
-        type: "function_call",
-        call_id: "call_1",
-        name: "get_weather",
-        arguments: '{"city":"北京"}',
+        model: "openai/gpt-6.1-sol",
+        store: false,
+        max_tokens: 1000,
+        temperature: 1,
+        messages: [
+          { role: "developer", content: "Be concise." },
+          { role: "user", content: "Hi" },
+        ],
+        tools: [{ type: "function", function: { name: "ping", parameters: { type: "object" } } }],
       },
-      { type: "function_call_output", call_id: "call_1", output: "晴 25°C" },
+      {
+        id: "openai/gpt-6.1-sol",
+        name: "GPT 6.1 Sol",
+        ownedBy: "openai",
+        surfaces: ["chat-completions", "responses"],
+      },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.prepared.protocol).toBe("chat-completions");
+    expect(res.prepared.surface).toBe("chat-completions");
+    expect(res.prepared.bridged).toBe(false);
+    expect(res.prepared.upstreamPayload["store"]).toBeUndefined();
+    expect(res.prepared.upstreamPayload["max_completion_tokens"]).toBe(1000);
+    expect(res.prepared.upstreamPayload["max_tokens"]).toBeUndefined();
+    expect(res.prepared.upstreamPayload["messages"]).toHaveLength(2);
+  });
+
+  it("translates multi-turn Gemini tools, uppercase schemas, nullable, googleSearch and thoughtSignature", () => {
+    const out = geminiRequestToChatPayload(
+      {
+        systemInstruction: { parts: [{ text: "Bot" }] },
+        contents: [
+          { role: "user", parts: [{ text: "Price of ETH?" }] },
+          {
+            role: "model",
+            parts: [
+              {
+                functionCall: { name: "quote", args: { sym: "ETH" } },
+                thoughtSignature: "sig_abc",
+              },
+            ],
+          },
+          {
+            role: "user",
+            parts: [{ functionResponse: { name: "quote", response: { price: 3200 } } }],
+          },
+        ],
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: "quote",
+                parameters: {
+                  type: "OBJECT",
+                  properties: { sym: { type: "STRING", nullable: true } },
+                },
+              },
+            ],
+          },
+          { googleSearch: {} },
+        ],
+        toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+      },
+      "google/gemini-3.8-flash",
+    );
+
+    const msgs = out["messages"] as {
+      role: string;
+      tool_call_id?: string;
+      tool_calls?: { id: string; extra_content?: { google: { thought_signature: string } } }[];
+    }[];
+    expect(msgs.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool"]);
+    const cid = msgs[2]?.tool_calls?.[0]?.id;
+    expect(cid).toBeTruthy();
+    expect(msgs[2]?.tool_calls?.[0]?.extra_content?.google.thought_signature).toBe("sig_abc");
+    expect(msgs[3]?.tool_call_id).toBe(cid);
+    const tools = out["tools"] as {
+      type: string;
+      function?: { parameters?: { type: string; properties: { sym: { type: unknown } } } };
+    }[];
+    expect(tools[0]?.function?.parameters?.type).toBe("object");
+    expect(tools[0]?.function?.parameters?.properties.sym.type).toEqual(["string", "null"]);
+    expect(tools[1]?.type).toBe("google_search");
+  });
+
+  it("bridges multi-role OpenAI Chat payloads to Anthropic and Responses without default system injection", () => {
+    const anth = openAIChatToAnthropicPayload(
+      {
+        model: "anthropic/claude-fable-5-1",
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "c1", type: "function", function: { name: "f", arguments: '{"x":1}' } },
+            ],
+          },
+          { role: "tool", tool_call_id: "c1", content: "ok" },
+        ],
+      },
+      "anthropic/claude-fable-5-1",
+    );
+    expect(anth["system"]).toBeUndefined();
+    expect((anth["messages"] as unknown[]).length).toBe(3);
+
+    const resp = openAIChatToResponsesPayload(
+      {
+        model: "openai/gpt-5.5-pro",
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }],
+          },
+          { role: "tool", tool_call_id: "c1", content: "ok" },
+        ],
+      },
+      "openai/gpt-5.5-pro",
+    );
+    expect(resp["instructions"]).toBeUndefined();
+    expect((resp["input"] as { type?: string }[]).slice(1)).toEqual([
+      { type: "function_call", call_id: "c1", name: "f", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "ok" },
+    ]);
+  });
+});
+
+describe("Multi-turn appendReplyToRequestObject & Templates", () => {
+  it("appends assistant tool calls and tool-result stubs for all four protocols", () => {
+    const reply = {
+      text: "",
+      toolCalls: [{ id: "call_1", name: "get_weather", arguments: '{"city":"Beijing"}' }],
+    };
+
+    const chatNext = appendReplyToRequestObject(
+      { model: "openai/gpt-6.1-sol", messages: [{ role: "user", content: "Beijing?" }] },
+      reply,
+      "chat-completions",
+    );
+    expect((chatNext["messages"] as { role: string }[]).map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+    ]);
+
+    const respNext = appendReplyToRequestObject(
+      { model: "openai/gpt-6.1-sol", input: "Beijing?" },
+      reply,
+      "responses",
+    );
+    expect((respNext["input"] as { type?: string }[]).map((x) => x.type ?? "message")).toEqual([
+      "message",
+      "function_call",
+      "function_call_output",
+    ]);
+
+    const anthNext = appendReplyToRequestObject(
+      { model: "anthropic/claude-fable-5-1", messages: [{ role: "user", content: "Beijing?" }] },
+      reply,
+      "messages",
+    );
+    expect((anthNext["messages"] as { role: string }[]).map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+    ]);
+
+    const gemNext = appendReplyToRequestObject(
+      {
+        model: "google/gemini-3.8-flash",
+        contents: [{ role: "user", parts: [{ text: "Beijing?" }] }],
+      },
+      reply,
+      "gemini",
+    );
+    expect((gemNext["contents"] as { role: string }[]).map((c) => c.role)).toEqual([
+      "user",
+      "model",
+      "user",
     ]);
   });
 
-  it("turns tool calls and results into Anthropic blocks", () => {
-    const { system, messages } = toAnthropicMessages(history);
-    expect(system).toBe("只说英文");
-    expect(messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-    expect(messages[1]?.content[0]).toEqual({
-      type: "tool_use",
-      id: "call_1",
-      name: "get_weather",
-      input: { city: "北京" },
-    });
-    expect(messages[2]?.content[0]).toEqual({
-      type: "tool_result",
-      tool_use_id: "call_1",
-      content: "晴 25°C",
-    });
+  it("round-trips JSON templates cleanly", () => {
+    const exported = templatesToJson(BUILTIN_PRESETS);
+    const imported = templatesFromJson(exported, () => "id-1");
+    expect("templates" in imported).toBe(true);
+    if ("templates" in imported) {
+      expect(imported.templates).toHaveLength(BUILTIN_PRESETS.length);
+    }
   });
 });
 
-describe("tools written in native API form", () => {
-  it("accepts the OpenAI and Anthropic shapes", () => {
-    const openai = parseToolsJson(
-      '[{"type":"function","function":{"name":"a","parameters":{"type":"object"}}}]',
-    );
-    const anthropic = parseToolsJson('[{"name":"b","input_schema":{"type":"object"}}]');
-    expect(openai).toEqual({ tools: [{ name: "a", parameters: { type: "object" } }] });
-    expect(anthropic).toEqual({ tools: [{ name: "b", parameters: { type: "object" } }] });
+describe("/api/chat native streaming and structured error passback", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.listModels.mockResolvedValue({
+      object: "list",
+      workspace_models: "included",
+      data: MOCK_MODELS,
+    });
   });
 
-  it("rejects invalid JSON", () => {
-    expect(parseToolsJson("[{")).toHaveProperty("error");
-  });
-});
-
-import { requestFromJson, requestToJson } from "@/lib/chat-template";
-
-describe("a whole request as native JSON", () => {
-  it("survives a round trip with every role and tools", () => {
-    const text = JSON.stringify({
-      model: "openai/gpt-6.1-sol",
-      format: "responses",
-      messages: [
-        { role: "system", content: "s" },
-        { role: "user", content: "u" },
+  it("streams OpenAI Responses tool calls and emits final native response JSON", async () => {
+    mocks.streamResponse.mockResolvedValue(
+      makeStream([
         {
-          role: "assistant",
-          content: null,
-          tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }],
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "function_call", call_id: "call_9", name: "get_weather", arguments: "" },
         },
-        { role: "tool", tool_call_id: "c1", content: "r" },
-      ],
-      tools: [{ type: "function", function: { name: "f", parameters: { type: "object" } } }],
+        {
+          type: "response.function_call_arguments.delta",
+          output_index: 0,
+          delta: '{"city":"Shanghai"}',
+        },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "function_call",
+            call_id: "call_9",
+            name: "get_weather",
+            arguments: '{"city":"Shanghai"}',
+          },
+        },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_1",
+            status: "completed",
+            usage: { input_tokens: 10, output_tokens: 6, total_tokens: 16 },
+          },
+        },
+      ]),
+    );
+
+    const res = await handleChatRequest(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: {
+            model: "gpt-6.1-sol",
+            stream: true,
+            input: "Shanghai weather",
+            tools: [{ type: "function", name: "get_weather", parameters: { type: "object" } }],
+          },
+          protocol: "auto",
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const events = await readNdjson(res);
+    expect(events[0]).toMatchObject({
+      t: "meta",
+      model: "openai/gpt-6.1-sol",
+      protocol: "responses",
+      surface: "responses",
+      bridged: false,
     });
-    const parsed = requestFromJson(text);
-    if ("error" in parsed) throw new Error(parsed.error);
-    expect(parsed.request.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool"]);
-    expect(parsed.request.messages[3]?.toolCallId).toBe("c1");
-    expect(requestFromJson(requestToJson(parsed.request))).toEqual(parsed);
+    expect(
+      events.some((e) => e.t === "tool_call_delta" && e.argumentsDelta === '{"city":"Shanghai"}'),
+    ).toBe(true);
+    expect(events.some((e) => e.t === "tool_call" && e.call.id === "call_9")).toBe(true);
+    expect(events.some((e) => e.t === "response")).toBe(true);
+    expect(events.at(-1)).toEqual({ t: "done", finishReason: "completed" });
   });
 
-  it("names what is wrong", () => {
-    expect(requestFromJson('{"model":"m","messages":[{"role":"bot","content":"x"}]}')).toHaveProperty(
-      "error",
+  it("returns exact HTTP status, Retry-After, and protocol-native error JSON on pre-stream GatewayError", async () => {
+    mocks.streamMessage.mockRejectedValue(
+      new RateLimitError("Rate limit exceeded", {
+        httpStatus: 429,
+        retryAfter: 5000,
+        ids: { requestId: "req_123" },
+      }),
     );
+
+    const res = await handleChatRequest(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: {
+            model: "claude-fable-5-1",
+            system: "sys",
+            messages: [{ role: "user", content: "hi" }],
+          },
+          protocol: "auto",
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("5");
+    const body = (await res.json()) as {
+      status: number;
+      retryAfterMs: number;
+      error: { type: string; error: { type: string; gateway_code: string } };
+    };
+    expect(body.status).toBe(429);
+    expect(body.retryAfterMs).toBe(5000);
+    expect(body.error.type).toBe("error");
+    expect(body.error.error.type).toBe("rate_limit_error");
+    expect(body.error.error.gateway_code).toBe("rate_limited");
+  });
+
+  it("emits structured mid-stream error event when stream fails partway through", async () => {
+    mocks.streamChatCompletion.mockResolvedValue(
+      makeStream(
+        [
+          {
+            id: "c1",
+            model: "google/gemini-3.8-flash",
+            choices: [{ index: 0, delta: { content: "Partial" }, finish_reason: null }],
+          },
+        ],
+        new RateLimitError("Mid-stream limit", { httpStatus: 429 }),
+      ),
+    );
+
+    const res = await handleChatRequest(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: {
+            model: "gemini-3.8-flash",
+            contents: [{ role: "user", parts: [{ text: "hello" }] }],
+          },
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const events = await readNdjson(res);
+    expect(events.some((e) => e.t === "text" && e.d === "Partial")).toBe(true);
+    const errEv = events.find((e) => e.t === "error");
+    expect(errEv).toBeDefined();
+    if (errEv && errEv.t === "error") {
+      expect(errEv.status).toBe(429);
+      expect(errEv.error).toMatchObject({
+        error: { code: 429, status: "RESOURCE_EXHAUSTED" },
+      });
+    }
   });
 });

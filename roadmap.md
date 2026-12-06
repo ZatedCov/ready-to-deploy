@@ -1,9 +1,9 @@
 # Roadmap
 
-- [ ] Custom model ID input in the chat page (besides the picker)
-- [ ] Multi-role conversation (system / user / assistant / tool), streaming
-- [ ] Every message editable in place: role and content (and delete)
-- [ ] Tool calling in native API form: tools as raw JSON, tool_calls shown raw, tool-role replies with tool_call_id
-- [ ] Conversation templates: save/load/delete a full request (model, format, messages, tools), export/import as file
-- [ ] JSON view: edit the whole request as native API JSON and send it
-- [ ] Template persistence beyond the session: waiting on the user's answer (session + file export for now)
+- [x] Pure JSON-only frontend workbench (strict JSON input validation, no plain-text chat box)
+- [x] Automatic native protocol detection (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Google Gemini Native)
+- [x] Gateway-native precision for multi-role conversations, tool calling, reasoning/thinking, and multimodal inputs (no forced default system prompt)
+- [x] Real-time streaming preview, raw native event stream viewer, and complete native response JSON viewer
+- [x] Structured HTTP & mid-stream protocol-native error passback (status, Retry-After, diagnostics JSON)
+- [x] Multi-turn assistant & tool-call reply append back into request JSON
+- [x] JSON templates: built-in presets for all four protocols, save/load/delete, export/import as file
