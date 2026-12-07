@@ -226,7 +226,7 @@ export async function handleChatRequest(request: Request): Promise<Response> {
   // Non-streaming mode: invoke upstream synchronously so upstream errors return exact HTTP status codes.
   if (!stream) {
     try {
-      const opts: CallOptions = { signal: request.signal };
+      const opts: CallOptions = {};
       let nativeResult: UnknownRecord;
       if (surface === "messages") {
         nativeResult = await callMessagesJson(upstreamPayload, opts);
@@ -379,7 +379,7 @@ export async function handleChatRequest(request: Request): Promise<Response> {
   // come back with their exact HTTP status code and protocol-native error JSON!
   let upstreamStream: GatewayStream<UnknownRecord>;
   try {
-    const opts: CallOptions = { signal: request.signal };
+    const opts: CallOptions = {};
     if (surface === "messages") {
       upstreamStream = await callMessagesStream(upstreamPayload, opts);
     } else if (surface === "responses") {
@@ -408,9 +408,14 @@ export async function handleChatRequest(request: Request): Promise<Response> {
   }
 
   const encoder = new TextEncoder();
+  // readyto-deferred-cancel:v1
+  let downstreamClosed = request.signal.aborted;
+  const onDownstreamClose = () => { downstreamClosed = true; };
+  request.signal.addEventListener("abort", onDownstreamClose, { once: true });
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
       const emit = (event: StreamEvent) => {
+        if (downstreamClosed) return;
         controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
       };
 
@@ -428,6 +433,7 @@ export async function handleChatRequest(request: Request): Promise<Response> {
           let stopReason: string | undefined;
 
           for await (const event of upstreamStream) {
+            if (downstreamClosed) break;
             emit({ t: "raw", event });
             const type = asString(event["type"]);
 
@@ -528,6 +534,7 @@ export async function handleChatRequest(request: Request): Promise<Response> {
           let finishReason: string | undefined;
 
           for await (const event of upstreamStream) {
+            if (downstreamClosed) break;
             emit({ t: "raw", event });
             const type = asString(event["type"]);
 
@@ -610,6 +617,7 @@ export async function handleChatRequest(request: Request): Promise<Response> {
           let lastUsage: UnknownRecord | undefined;
 
           for await (const event of upstreamStream) {
+            if (downstreamClosed) break;
             respId = asString(event["id"]) ?? respId;
             respModel = asString(event["model"]) ?? respModel;
 
@@ -757,8 +765,13 @@ export async function handleChatRequest(request: Request): Promise<Response> {
           error: info.error,
         });
       } finally {
-        controller.close();
+        request.signal.removeEventListener("abort", onDownstreamClose);
+        try { controller.close(); } catch { /* Downstream already closed. */ }
       }
+    },
+    cancel() {
+      downstreamClosed = true;
+      request.signal.removeEventListener("abort", onDownstreamClose);
     },
   });
 

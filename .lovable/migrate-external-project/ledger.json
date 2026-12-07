@@ -1,8 +1,51 @@
 [
-  {"capability":"code: chat UI (/, ai-elements, ui components, theme)","source":"code-archive","outcome":"migrate","status":"verified","next_action":"none"},
-  {"capability":"AI chat endpoint /api/chat + model list server function (Lovable AI Gateway SDK)","source":"code-archive","outcome":"migrate","status":"verified","next_action":"none"},
-  {"capability":"public endpoints /v1/* and /v1beta/* (OpenAI/Anthropic/Gemini-compatible passthrough gated by one shared key, hardcoded default in source)","source":"code-archive","outcome":"not migrated","status":"declined","next_action":"none: no interface in the app calls these routes; the AI gateway is only for features inside the app"},
-  {"capability":"hidden 'endpoints' dialog (triple-click title)","source":"code-archive","outcome":"not migrated","status":"declined","next_action":"none: only documents the omitted routes"},
-  {"capability":"schema / records / auth / storage / payments / email / schedules","source":"code-archive","outcome":"absent in source","status":"verified","next_action":"none"},
-  {"capability":"secrets","source":"code-archive","outcome":"LOVABLE_API_KEY provided by platform; GATEWAY_API_KEY not needed","status":"verified","next_action":"none"}
+  {
+    "capability": "code: JSON request workbench UI (/, ai-elements, chat components, ui components, theme, favicon)",
+    "source": "code-archive",
+    "outcome": "migrate",
+    "status": "verified",
+    "next_action": "none"
+  },
+  {
+    "capability": "AI endpoint /api/chat + model list server function (Lovable AI Gateway SDK), called by the workbench page",
+    "source": "code-archive",
+    "outcome": "migrate",
+    "status": "verified",
+    "next_action": "none"
+  },
+  {
+    "capability": "public endpoints /api/public/chat and /api/public/models (gateway passthrough gated by one shared key, default key hardcoded in source) plus docs/API.md, native-sse helper and their tests",
+    "source": "code-archive",
+    "outcome": "not migrated",
+    "status": "declined",
+    "next_action": "none: no screen in the app calls these routes; the AI gateway is only for features inside the app"
+  },
+  {
+    "capability": "'接口' dialog (api-endpoint-dialog) on the workbench",
+    "source": "code-archive",
+    "outcome": "not migrated",
+    "status": "declined",
+    "next_action": "none: only documents the omitted routes"
+  },
+  {
+    "capability": "schema / records / auth / authorization / storage / payments / email / schedules / webhooks",
+    "source": "code-archive",
+    "outcome": "absent in source",
+    "status": "verified",
+    "next_action": "none"
+  },
+  {
+    "capability": "secrets",
+    "source": "code-archive",
+    "outcome": "LOVABLE_API_KEY provided by platform; CHAT_API_KEY not needed",
+    "status": "verified",
+    "next_action": "none"
+  },
+  {
+    "capability": "cutover",
+    "source": "code-archive",
+    "outcome": "publish from this project",
+    "status": "pending",
+    "next_action": "user publishes"
+  }
 ]

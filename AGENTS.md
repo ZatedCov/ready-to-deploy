@@ -31,7 +31,7 @@ use the editor.
 
 ## Project rules
 
-- AI model calls live only in `src/routes/api/chat.ts` and `src/lib/models.*`, called by the chat page. Why: the workspace AI credential is for features inside this app; never add key-gated passthrough routes (e.g. `/v1/*`) that no screen calls.
-- Chat streams plain text from `/api/chat`; the model is picked at runtime from `listModels()`. Why: the picker shows whatever the workspace catalog offers.
-- Conversation state stays in memory only (no database, no sign-in). Why: single-session chat by design.
-- `/api/public/chat` is the authenticated downstream API. Independent HTTP requests run concurrently with separate NDJSON streams; optional arrays use request-tagged NDJSON envelopes. Why: downstream callers must never wait for an earlier stream, and errors must remain attached to their request.
+- AI model calls live only in `src/routes/api/chat.ts`, `src/routes/api/models.ts` and `src/lib/models.*`, called by the workbench page. Why: the workspace AI credential is for features inside this app; never add key-gated passthrough routes (e.g. `/v1/*`, `/api/public/*`) that no screen calls.
+- The workbench streams NDJSON from `/api/chat`; models come from `listModels()` at runtime. Why: the picker shows whatever the workspace catalog offers.
+- Request and template state stays in the browser (no database, no sign-in). Why: single-session tool by design.
+- `/api/models` (the picker's refresh button) calls `listModels()` on every request with `Cache-Control: no-store`; never cache the list server-side. Why: the list must reflect the upstream catalog at call time.

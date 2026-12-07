@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
+import { queryOptions, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   ArrowUp,
@@ -8,6 +8,7 @@ import {
   Check,
   Copy,
   CornerDownLeft,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Square,
@@ -15,6 +16,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { getChatModels } from "@/lib/models.functions";
+import type { ChatModelOption } from "@/lib/models.server";
 import {
   Select,
   SelectContent,
@@ -34,7 +36,6 @@ import { MessageResponse } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { TemplateMenu } from "@/components/chat/template-menu";
 import { BatchResults, type BatchResultItem } from "@/components/chat/batch-results";
-import { ApiEndpointDialog } from "@/components/chat/api-endpoint-dialog";
 import {
   PROTOCOL_LABELS,
   PROTOCOLS,
@@ -180,6 +181,26 @@ async function readHttpError(res: Response): Promise<ErrorDetails> {
 function JsonWorkbenchPage() {
   const { data: modelData } = useSuspenseQuery(modelsQuery);
   const models = modelData.models;
+  const queryClient = useQueryClient();
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const refreshModels = async () => {
+    setRefreshingModels(true);
+    try {
+      const res = await fetch("/api/models", { cache: "no-store" });
+      const data = (await res.json()) as { models?: ChatModelOption[]; error?: string };
+      queryClient.setQueryData(modelsQuery.queryKey, {
+        models: data.models ?? [],
+        ...(data.error ? { error: data.error } : {}),
+      });
+    } catch {
+      queryClient.setQueryData(modelsQuery.queryKey, {
+        models: [],
+        error: "模型列表暂时获取失败",
+      });
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
   const vendors = useMemo(() => [...new Set(models.map((m) => m.ownedBy))], [models]);
 
   const [jsonText, setJsonText] = useState<string>(DEFAULT_JSON_DRAFT);
@@ -862,6 +883,16 @@ function JsonWorkbenchPage() {
               ))}
             </SelectContent>
           </Select>
+          <button
+            type="button"
+            onClick={refreshModels}
+            disabled={busy || refreshingModels}
+            aria-label="刷新模型列表"
+            title="重新获取模型列表"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground disabled:opacity-50"
+          >
+            <RefreshCw className={refreshingModels ? "size-3.5 animate-spin" : "size-3.5"} />
+          </button>
 
           {/* Protocol auto / manual selector */}
           <Select
@@ -894,8 +925,6 @@ function JsonWorkbenchPage() {
               流式
             </Label>
           </div>
-
-          <ApiEndpointDialog disabled={busy} />
 
           <TemplateMenu
             templates={templates}
