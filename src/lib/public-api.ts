@@ -1,3 +1,5 @@
+import { DEFAULT_PUBLIC_API_KEY } from "./public-api-default-key";
+
 export const PUBLIC_API_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -20,7 +22,7 @@ async function tokenMatches(actual: string, expected: string): Promise<boolean> 
 }
 
 export async function authorizePublicApiRequest(request: Request): Promise<Response | null> {
-  const expected = process.env["CHAT_API_KEY"];
+  const expected = process.env["CHAT_API_KEY"] || DEFAULT_PUBLIC_API_KEY;
   if (!expected) {
     return Response.json(
       { error: { message: "CHAT_API_KEY 尚未配置。", type: "configuration_error" } },
