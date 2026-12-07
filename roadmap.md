@@ -18,3 +18,4 @@
 - [x] Optional native SSE / native JSON output on /api/public/chat
 - [x] Write full downstream API documentation (docs/API.md) and link it from README
 - [x] Commit and push to the user's GitHub repository
+- [x] Ship a built-in default downstream API key so a fresh import needs no setup
