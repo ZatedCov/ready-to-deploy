@@ -5,12 +5,14 @@
 
 ## 认证
 
-所有接口都要带密钥（项目密钥 `CHAT_API_KEY`），两种写法任选：
+所有接口都要带密钥，两种写法任选：
 
 ```
 Authorization: Bearer <CHAT_API_KEY>
 X-API-Key: <CHAT_API_KEY>
 ```
+
+密钥来源：项目密钥 `CHAT_API_KEY` 优先；未设置时使用代码内置的默认密钥（`src/lib/public-api-default-key.ts`），因此从本仓库新建的项目无需再配置即可调用。
 
 缺少或错误时返回 `401`。接口支持 CORS（`OPTIONS` 返回 204）。
 
